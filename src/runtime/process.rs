@@ -40,6 +40,17 @@ impl Runtime for ProcessRuntime {
 
     async fn spawn(&self, name: &str, spec: &ServiceConfig) -> anyhow::Result<SpawnedService> {
         let mut child = spawn_child(spec)?;
+        #[cfg(windows)]
+        let job = match win::Job::adopt(&child) {
+            Ok(job) => Some(job),
+            Err(err) => {
+                event!(
+                    self.bus,
+                    "arig: cannot put '{name}' in a job ({err}); killing it will not reach what its shell launched"
+                );
+                None
+            }
+        };
         let stdout = child.stdout.take().map(|s| Box::new(s) as OutputStream);
         let stderr = child.stderr.take().map(|s| Box::new(s) as OutputStream);
         let hook = spec.shutdown.as_ref().map(|sd| ResolvedShutdown {
@@ -53,6 +64,8 @@ impl Runtime for ProcessRuntime {
             handle: Box::new(ProcessChild {
                 name: name.to_string(),
                 child,
+                #[cfg(windows)]
+                job,
                 hook,
                 bus: self.bus.clone(),
             }),
@@ -74,6 +87,11 @@ struct ResolvedShutdown {
 pub struct ProcessChild {
     name: String,
     child: tokio::process::Child,
+    /// The job the service runs in, which is how a kill reaches the whole
+    /// tree. `None` if it could not be set up, and the kill then reaches the
+    /// shell alone.
+    #[cfg(windows)]
+    job: Option<win::Job>,
     hook: Option<ResolvedShutdown>,
     bus: Bus,
 }
@@ -173,6 +191,11 @@ impl RunningService for ProcessChild {
         if let Some(pid) = pid {
             kill_process_group(pid);
         }
+        // The Windows counterpart of the group kill above.
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
         // tokio's kill reaps the child as well as signalling it.
         let _ = self.child.kill().await;
         #[cfg(unix)]
@@ -249,8 +272,9 @@ fn send_shutdown_signal(child: &tokio::process::Child) {
 }
 
 /// Kill a process group: a shutdown hook and whatever it started, or a
-/// service whose shell forked. On Windows the job object already owns the
-/// tree, so this is a no-op there.
+/// service whose shell forked. A no-op on Windows, which has no counterpart
+/// addressed by pid: a service is killed through its job instead, and a
+/// hook's tree goes when the supervisor's own job closes.
 fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     unix::send_sigkill(pid);
@@ -284,12 +308,68 @@ fn shell_args(command: &str) -> Vec<&str> {
 // ---------------------------------------------------------------------------
 #[cfg(windows)]
 mod win {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Console::{
         CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent, GetConsoleWindow,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
 
     const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    /// A job holding one service: the shell that was spawned and everything
+    /// it goes on to launch. Killing the shell's process leaves the rest
+    /// running; terminating the job does not.
+    ///
+    /// The service is assigned after it has been spawned, so a process its
+    /// shell launches before that lands is not in the job. Closing that gap
+    /// means spawning suspended, which the spawn API here does not offer.
+    pub struct Job(HANDLE);
+
+    // The handle is only ever passed to the job calls below, which may be
+    // made from any thread.
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    impl Job {
+        pub fn adopt(child: &tokio::process::Child) -> std::io::Result<Self> {
+            let process = child
+                .raw_handle()
+                .ok_or_else(|| std::io::Error::other("the process has already exited"))?;
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if AssignProcessToJobObject(job, process as HANDLE) == 0 {
+                    let err = std::io::Error::last_os_error();
+                    CloseHandle(job);
+                    return Err(err);
+                }
+                Ok(Self(job))
+            }
+        }
+
+        /// Kill everything in the job. Nothing to do about a failure: the
+        /// caller goes on to kill the shell itself either way.
+        pub fn terminate(&self) {
+            unsafe {
+                TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // Closing the handle ends nothing: a service that exited by
+            // itself may have left work running on purpose.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
 
     fn has_console() -> bool {
         unsafe { !GetConsoleWindow().is_null() }
