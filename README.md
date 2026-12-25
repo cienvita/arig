@@ -228,3 +228,7 @@ Plugin platform:
 ## License
 
 Dual-licensed under either of MIT or Apache-2.0, at your option.
+
+## Development
+
+Developed with Anthropic's Claude models, Fable and Opus.
