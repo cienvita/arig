@@ -55,6 +55,20 @@ the URL answers with a status from 200 to 399; plain `http://` only. `timeout:`
         http: http://127.0.0.1:8080/healthz
         timeout: 30s
 
+A long-running service that exits by itself once the stack is up takes the
+rest of the stack down, unless it has a `restart:` policy. `on-failure`
+starts it again after a non-zero exit, `always` after any exit; the default
+is `never`. The wait before a restart starts at 200ms and doubles each time
+the service exits again, up to 30s, and resets once an instance has stayed up
+for a minute. The rest of the stack is left running meanwhile, dependents
+included. `arig stop` on a service that is waiting to restart calls the
+restart off. A service that exits while the stack is still coming up fails
+the startup whatever its policy.
+
+    worker:
+      command: ./worker
+      restart: on-failure
+
 ## Commands
 
 `arig up` runs every service's `build:` before the first service starts, then
@@ -176,7 +190,8 @@ Command surface:
       [docs/service-lifecycle.md](docs/service-lifecycle.md)
 - [x] Single-service `status`, `logs`
 - [ ] Single-service `env`
-- [ ] `arig run` for oneshots, crash-restart policy, watch mode
+- [x] Crash-restart policy
+- [ ] `arig run` for oneshots, watch mode
 
 Plugin platform:
 - [x] Docker runtime via bollard

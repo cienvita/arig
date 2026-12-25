@@ -60,6 +60,26 @@
         }
       }
     },
+    "RestartPolicy": {
+      "description": "What an exit nobody asked for leads to.",
+      "oneOf": [
+        {
+          "description": "The exit is a failure of the stack, which is shut down.",
+          "type": "string",
+          "const": "never"
+        },
+        {
+          "description": "Start the service again if it exited with a non-zero status.",
+          "type": "string",
+          "const": "on-failure"
+        },
+        {
+          "description": "Start the service again whatever it exited with.",
+          "type": "string",
+          "const": "always"
+        }
+      ]
+    },
     "ServiceConfig": {
       "type": "object",
       "properties": {
@@ -118,6 +138,10 @@
               "type": "null"
             }
           ]
+        },
+        "restart": {
+          "description": "What to do when a long-running service exits by itself once the\nstack is up. `never`, the default, takes the rest of the stack down;\n`on-failure` starts it again after a non-zero exit, `always` after\nany exit.",
+          "$ref": "#/$defs/RestartPolicy"
         },
         "runtime": {
           "description": "Which runtime runs this service. `process` runs it via the system\nshell; `docker` runs it as a container.",
