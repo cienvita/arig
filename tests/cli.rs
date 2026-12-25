@@ -88,17 +88,65 @@ fn ps_lists_the_services_as_json() {
         .args(["--format", "json", "ps"])
         .output()
         .expect("run arig ps");
+    let status = arig(&dir)
+        .args(["status", "sleeper", "--format", "json"])
+        .output()
+        .expect("run arig status");
+    let stranger = arig(&dir)
+        .args(["status", "nobody", "--format", "json"])
+        .output()
+        .expect("run arig status");
     let down = arig(&dir)
         .args(["down", "--format", "json"])
         .output()
         .expect("run arig down");
 
     assert!(ps.status.success(), "ps failed");
+    assert_eq!(json(&status)["services"], json(&ps)["services"]);
+    assert_eq!(json(&stranger)["ok"], false);
     let answer = json(&ps);
     assert_eq!(answer["ok"], true);
     assert_eq!(answer["services"][0]["name"], "sleeper");
     assert_eq!(answer["services"][0]["status"], "running");
     assert_eq!(json(&down), serde_json::json!({"ok": true}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn logs_prints_what_a_service_wrote_after_the_stack_is_gone() {
+    let dir = workspace(
+        "logs",
+        "services:\n  talker:\n    command: echo one&& echo two&& echo three\n    type: oneshot\n",
+    );
+    let up = arig(&dir).arg("up").output().expect("run arig up");
+    assert!(up.status.success(), "up failed");
+
+    let all = arig(&dir)
+        .args(["logs", "talker"])
+        .output()
+        .expect("run arig logs");
+    let last = arig(&dir)
+        .args(["logs", "talker", "-n", "1"])
+        .output()
+        .expect("run arig logs -n");
+    let unknown = arig(&dir)
+        .args(["logs", "nobody"])
+        .output()
+        .expect("run arig logs");
+
+    let lines = |output: &std::process::Output| -> Vec<String> {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| line.trim_end().to_string())
+            .collect()
+    };
+    assert_eq!(lines(&all), ["one", "two", "three"]);
+    assert_eq!(lines(&last), ["three"]);
+    assert!(!unknown.status.success(), "an unknown service is an error");
+    assert!(
+        String::from_utf8_lossy(&unknown.stderr).contains("no service 'nobody'"),
+        "the error names the service"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

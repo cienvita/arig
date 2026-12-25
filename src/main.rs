@@ -3,6 +3,7 @@ mod config;
 mod dag;
 mod event;
 mod ipc;
+mod logs;
 mod probe;
 mod protocol;
 mod registry;
@@ -111,6 +112,22 @@ enum Commands {
         #[arg(long, default_value = "2m", value_parser = humantime::parse_duration)]
         timeout: std::time::Duration,
     },
+    /// Show one service's row of `ps`
+    Status {
+        /// Service to report on
+        service: String,
+    },
+    /// Print one service's output from the most recent session
+    Logs {
+        /// Service whose log to print
+        service: String,
+        /// Print only the last N lines
+        #[arg(short = 'n', long, value_name = "N")]
+        tail: Option<usize>,
+        /// Keep printing as the service writes more
+        #[arg(short, long)]
+        follow: bool,
+    },
     /// Print the JSON schema for arig.yaml to stdout
     Schema,
     /// Internal: act as a workspace supervisor. Spawned by `arig up --detach`.
@@ -149,7 +166,8 @@ fn report(format: Format, result: anyhow::Result<Option<Done>>) -> i32 {
     match format {
         Format::Text => match result {
             Ok(Some(Done::Message(message))) => println!("arig: {message}"),
-            Ok(Some(Done::Services(services))) => client::print_ps(&services),
+            Ok(Some(Done::Services(services))) => client::print_ps(&services, &services),
+            Ok(Some(Done::Service { row, all })) => client::print_ps(&[row], &all),
             Ok(None) => {}
             Err(err) => {
                 // What returning the error from main would print.
@@ -164,6 +182,7 @@ fn report(format: Format, result: anyhow::Result<Option<Done>>) -> i32 {
             let failed = result.is_err();
             let response = match result {
                 Ok(Some(Done::Services(services))) => protocol::Response::ps(services),
+                Ok(Some(Done::Service { row, .. })) => protocol::Response::ps(vec![row]),
                 Ok(_) => protocol::Response::ok(),
                 Err(err) => protocol::Response::err(format!("{err:#}")),
             };
@@ -188,7 +207,11 @@ async fn run(cli: Cli) -> anyhow::Result<Option<Done>> {
     if cli.format == Format::Json
         && matches!(
             cli.command,
-            Commands::Init | Commands::Schema | Commands::Up { .. } | Commands::Supervise { .. }
+            Commands::Init
+                | Commands::Schema
+                | Commands::Logs { .. }
+                | Commands::Up { .. }
+                | Commands::Supervise { .. }
         )
     {
         anyhow::bail!("--format json applies to the commands that talk to a running supervisor");
@@ -247,6 +270,18 @@ async fn run(cli: Cli) -> anyhow::Result<Option<Done>> {
         Commands::Down => {
             let cwd = std::env::current_dir()?;
             client::down(&cwd).await.map(Some)
+        }
+        Commands::Status { service } => {
+            let cwd = std::env::current_dir()?;
+            client::status(&cwd, &service).await.map(Some)
+        }
+        Commands::Logs {
+            service,
+            tail,
+            follow,
+        } => {
+            let config = config::ArigConfig::load(&cli.file)?;
+            logs::logs(&config, &service, tail, follow).map(|()| None)
         }
         Commands::Ps => {
             let cwd = std::env::current_dir()?;
