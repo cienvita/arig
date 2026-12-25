@@ -52,11 +52,12 @@ pub async fn wait(workspace: &Path, timeout: Duration) -> Result<()> {
         ),
     };
     if !resp.ok {
-        anyhow::bail!(
-            "wait: {}. check {} for details",
-            resp.error.unwrap_or_else(|| "unknown".into()),
-            log.display(),
-        );
+        let reason = resp.error.unwrap_or_else(|| "unknown".into());
+        // Nothing in the log explains a supervisor that is merely older.
+        if predates(&reason) {
+            anyhow::bail!("wait: {}", explain(Some(reason), "wait"));
+        }
+        anyhow::bail!("wait: {reason}. check {} for details", log.display());
     }
     println!("arig: ready");
     Ok(())
@@ -166,12 +167,18 @@ async fn lifecycle(
 /// which reads like a bug rather than the version skew it is.
 fn explain(error: Option<String>, verb: &str) -> String {
     let reason = error.unwrap_or_else(|| "unknown".into());
-    if reason.contains("parse request") {
+    if predates(&reason) {
         return format!(
             "this supervisor predates `arig {verb}`; bounce the stack to pick up the new binary"
         );
     }
     reason
+}
+
+/// Whether a refusal is the supervisor failing to parse the request at all,
+/// which from a client it accepted a connection from means it is older.
+fn predates(reason: &str) -> bool {
+    reason.contains("parse request")
 }
 
 /// Where a detached supervisor's own output goes. Fixed rather than read from
@@ -336,6 +343,19 @@ mod tests {
 
     /// `pending` is wider than the `READY` heading, and every column after it
     /// used to be pushed out of line on the row that carried it.
+    #[test]
+    fn a_request_the_supervisor_cannot_parse_is_explained_as_version_skew() {
+        let older = "parse request: unknown variant `wait`, expected `ps` or `down`";
+        let explained = explain(Some(older.to_string()), "wait");
+        assert!(
+            explained.contains("predates `arig wait`"),
+            "got: {explained}"
+        );
+
+        let refusal = "'api' is already running";
+        assert_eq!(explain(Some(refusal.to_string()), "start"), refusal);
+    }
+
     #[test]
     fn a_value_wider_than_its_heading_keeps_the_table_aligned() {
         let mut waiting = row("api", "running", &[]);
