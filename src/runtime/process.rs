@@ -389,9 +389,10 @@ mod tests {
     /// A service whose shell forks its command and ignores the shutdown
     /// signal, which an ignored disposition passes on to the fork. Returns it
     /// once the fork has announced itself: acting before it exists would prove
-    /// nothing.
+    /// nothing. The reader is on the service's stdout, which the fork holds
+    /// open for as long as it lives.
     #[cfg(unix)]
-    async fn forked_service() -> (SpawnedService, i32) {
+    async fn forked_service() -> (SpawnedService, Output) {
         // Scoped to the fixture: everything using it is unix-only, and an
         // import at module level would be unused on Windows.
         use tokio::io::AsyncBufReadExt;
@@ -406,8 +407,6 @@ mod tests {
             )
             .await
             .expect("spawn");
-        let pid = spawned.handle.pid().expect("a host process has a pid") as i32;
-
         let mut lines =
             tokio::io::BufReader::new(spawned.stdout.take().expect("stdout is piped")).lines();
         tokio::time::timeout(Duration::from_secs(10), lines.next_line())
@@ -415,20 +414,23 @@ mod tests {
             .expect("the fork must announce itself")
             .expect("read stdout");
 
-        (spawned, pid)
+        (spawned, lines)
     }
 
-    /// Whether anything is left in the group led by `pid`. Signal 0 asks
-    /// without sending anything.
     #[cfg(unix)]
-    async fn group_gone(pid: i32) -> bool {
-        for _ in 0..200 {
-            if unsafe { libc::kill(-pid, 0) } != 0 {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        false
+    type Output = tokio::io::Lines<tokio::io::BufReader<super::super::OutputStream>>;
+
+    /// Whether everything the service forked is dead. Each of them inherited
+    /// the write end of its stdout, so the pipe ends when the last one does.
+    /// Asking the process group with signal 0 does not answer this: a killed
+    /// process stays in its group until it is reaped, and how soon an orphan
+    /// is reaped is up to the host.
+    #[cfg(unix)]
+    async fn forks_gone(mut output: Output) -> bool {
+        let drained = async { while let Ok(Some(_)) = output.next_line().await {} };
+        tokio::time::timeout(Duration::from_secs(10), drained)
+            .await
+            .is_ok()
     }
 
     /// A oneshot that overruns its timeout, and a build cut short by a
@@ -437,12 +439,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn killing_a_service_takes_the_rest_of_its_process_group() {
-        let (mut spawned, pid) = forked_service().await;
+        let (mut spawned, output) = forked_service().await;
 
         spawned.handle.kill().await;
 
         assert!(
-            group_gone(pid).await,
+            forks_gone(output).await,
             "the process group outlived the service"
         );
     }
@@ -453,7 +455,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stopping_a_service_that_ignores_the_signal_takes_its_group_too() {
-        let (mut spawned, pid) = forked_service().await;
+        let (mut spawned, output) = forked_service().await;
 
         spawned.handle.begin_stop();
         match spawned.handle.finish_stop().await {
@@ -461,7 +463,10 @@ mod tests {
             StopOutcome::Exited(status) => panic!("the trap must outlast the signal, got {status}"),
         }
 
-        assert!(group_gone(pid).await, "the process group outlived the stop");
+        assert!(
+            forks_gone(output).await,
+            "the process group outlived the stop"
+        );
     }
 
     #[tokio::test]
