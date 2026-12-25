@@ -15,6 +15,12 @@ pub enum Done {
     Message(String),
     /// The rows of `ps`.
     Services(Vec<ServiceSnapshot>),
+    /// One service's row, with the rest of the stack for what its row says
+    /// about its dependencies.
+    Service {
+        row: ServiceSnapshot,
+        all: Vec<ServiceSnapshot>,
+    },
 }
 
 pub async fn down(workspace: &Path) -> Result<Done> {
@@ -210,8 +216,21 @@ pub async fn ps(workspace: &Path) -> Result<Done> {
     Ok(Done::Services(resp.services.unwrap_or_default()))
 }
 
-pub fn print_ps(services: &[ServiceSnapshot]) {
-    for line in render_ps(services) {
+/// One service's row out of what `ps` reports.
+pub async fn status(workspace: &Path, service: &str) -> Result<Done> {
+    let Done::Services(all) = ps(workspace).await? else {
+        unreachable!("ps answers with services");
+    };
+    let Some(row) = all.iter().find(|s| s.name == service).cloned() else {
+        anyhow::bail!("status: no service '{service}' in this stack");
+    };
+    Ok(Done::Service { row, all })
+}
+
+/// Print rows of the `ps` table. `all` is the whole stack, which a row's note
+/// about its dependencies is read from.
+pub fn print_ps(rows: &[ServiceSnapshot], all: &[ServiceSnapshot]) {
+    for line in render_ps(rows, all) {
         println!("{line}");
     }
 }
@@ -219,7 +238,7 @@ pub fn print_ps(services: &[ServiceSnapshot]) {
 /// The `ps` table, header first. Every column is as wide as the widest thing
 /// in it, header included, since a value wider than its header would push
 /// everything after it out of line.
-fn render_ps(services: &[ServiceSnapshot]) -> Vec<String> {
+fn render_ps(services: &[ServiceSnapshot], all: &[ServiceSnapshot]) -> Vec<String> {
     let width = |header: &str, values: &mut dyn Iterator<Item = usize>| {
         values.max().unwrap_or(0).max(header.len())
     };
@@ -234,7 +253,7 @@ fn render_ps(services: &[ServiceSnapshot]) -> Vec<String> {
     // A supervisor from before these existed reports none of them, and its
     // table is printed the way it always was rather than with empty columns.
     let uptimes: Vec<String> = services.iter().map(uptime).collect();
-    let notes: Vec<String> = services.iter().map(|s| note(s, services)).collect();
+    let notes: Vec<String> = services.iter().map(|s| note(s, all)).collect();
     let show_desired = services.iter().any(|s| s.desired.is_some());
     // Only worth a column once something has actually been restarted.
     let show_restarts = services.iter().any(|s| s.restarts > 0);
@@ -370,7 +389,7 @@ mod tests {
         let rows = [row("db", "running", &[]), waiting];
 
         assert_eq!(
-            render_ps(&rows).join("\n"),
+            render_ps(&rows, &rows).join("\n"),
             concat!(
                 "NAME  WAVE      PID  KIND     STATUS   READY    DESIRED  RESTARTS  UPTIME\n",
                 "db       0        1  service  running  -        up              0       -\n",
