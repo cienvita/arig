@@ -105,6 +105,7 @@ pub trait Runtime: Send + Sync {
             ready: None,
             timeout: spec.timeout,
             shutdown: None,
+            restart: Default::default(),
         })
     }
 }

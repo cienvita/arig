@@ -414,6 +414,7 @@ mod tests {
             ready: None,
             timeout: None,
             shutdown: None,
+            restart: Default::default(),
         }
     }
 

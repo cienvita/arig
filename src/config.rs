@@ -95,6 +95,37 @@ pub struct ServiceConfig {
     /// signalling the process directly. Useful for thin CLI wrappers that
     /// delegate to a daemon (e.g. `docker compose up`).
     pub shutdown: Option<ShutdownConfig>,
+    /// What to do when a long-running service exits by itself once the
+    /// stack is up. `never`, the default, takes the rest of the stack down;
+    /// `on-failure` starts it again after a non-zero exit, `always` after
+    /// any exit.
+    #[serde(default)]
+    pub restart: RestartPolicy,
+}
+
+/// What an exit nobody asked for leads to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestartPolicy {
+    /// The exit is a failure of the stack, which is shut down.
+    #[default]
+    Never,
+    /// Start the service again if it exited with a non-zero status.
+    OnFailure,
+    /// Start the service again whatever it exited with.
+    Always,
+}
+
+impl RestartPolicy {
+    /// Whether an exit is one this policy starts the service again after.
+    /// `clean` is whether it exited with status zero.
+    pub fn covers(self, clean: bool) -> bool {
+        match self {
+            RestartPolicy::Never => false,
+            RestartPolicy::OnFailure => !clean,
+            RestartPolicy::Always => true,
+        }
+    }
 }
 
 /// Shutdown hook configuration for a service.

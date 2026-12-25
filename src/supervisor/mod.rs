@@ -2,7 +2,7 @@ mod logs;
 mod msg;
 mod platform;
 
-use crate::config::{ArigConfig, ServiceConfig, ServiceType};
+use crate::config::{ArigConfig, RestartPolicy, ServiceConfig, ServiceType};
 use crate::dag;
 use crate::event::{Bus, Event, ServiceKind, event};
 use crate::ipc;
@@ -29,6 +29,16 @@ use tokio::sync::{mpsc, oneshot};
 const IO_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
+/// The wait before the first restart of a service that exited. Doubles with
+/// each exit that follows, up to the ceiling.
+const RESPAWN_BASE: Duration = Duration::from_millis(200);
+const RESPAWN_CEILING: Duration = Duration::from_secs(30);
+/// An instance that stayed up this long was not part of a crash loop, and the
+/// next exit starts from the base wait again.
+const RESPAWN_STABLE: Duration = Duration::from_secs(60);
+/// How long to leave a restart that found a command in flight on its service
+/// before looking again.
+const RESPAWN_RETRY: Duration = Duration::from_secs(1);
 
 /// A service the kernel is responsible for: the runtime's handle on it, plus
 /// the log plumbing the kernel set up around it.
@@ -39,6 +49,8 @@ struct ManagedChild {
     tail: LogTail,
     last_output: LastOutput,
     io_tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// When this instance was spawned.
+    started: Instant,
 }
 
 /// A readiness check the kernel must see pass before the next wave starts.
@@ -62,6 +74,13 @@ struct Steady {
     /// instance alone. They report on the bus by themselves, and are kept
     /// here only so that stopping the instance stops its probe.
     watching: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// Services that exited and are waiting to be started again, with the
+    /// generation of the wait. Removing an entry is how a restart is called
+    /// off.
+    respawns: HashMap<String, Seq>,
+    /// How many times in a row each service has exited without staying up,
+    /// which is what the wait before its next restart grows with.
+    crashes: HashMap<String, u32>,
     /// Handed to each command as it is accepted, so a phase reporting back
     /// late can be told from the one running now.
     next_seq: Seq,
@@ -390,6 +409,7 @@ impl Kernel {
             tail,
             last_output,
             io_tasks,
+            started: Instant::now(),
         })
     }
 
@@ -403,6 +423,13 @@ impl Kernel {
                 .runtime(&service.runtime)
                 .and_then(|runtime| runtime.validate(name, service))
                 .with_context(|| format!("service '{name}'"))?;
+            if service.service_type == ServiceType::Oneshot
+                && service.restart != RestartPolicy::Never
+            {
+                anyhow::bail!(
+                    "service '{name}': restart applies to long-running services, not oneshots"
+                );
+            }
         }
         Ok(())
     }
@@ -721,6 +748,8 @@ impl Kernel {
                 .collect(),
             inflight: HashMap::new(),
             watching: HashMap::new(),
+            respawns: HashMap::new(),
+            crashes: HashMap::new(),
             next_seq: 0,
         };
         self.steady_state(&mut steady, msg_rx).await
@@ -770,6 +799,10 @@ impl Kernel {
                     return Ok(());
                 }
                 Action::Exited(idx, status) => {
+                    if self.restarts_after(steady, idx, &status) {
+                        self.respawn_later(steady, idx, status).await;
+                        continue;
+                    }
                     self.report_unexpected_exit(steady, idx, status).await;
                     // The teardown below is a shutdown by another name, and
                     // work that gives up on the watch, a build in particular,
@@ -813,6 +846,129 @@ impl Kernel {
         dump_tail(&self.bus, &name, &steady.children[idx].tail);
     }
 
+    /// Whether the service's `restart:` policy covers this exit. A wait that
+    /// failed says nothing about how the service ended, and is treated as
+    /// the failure it most likely was.
+    fn restarts_after(&self, steady: &Steady, idx: usize, status: &anyhow::Result<Exit>) -> bool {
+        let clean = status.as_ref().is_ok_and(Exit::success);
+        self.config
+            .services
+            .get(&steady.children[idx].name)
+            .is_some_and(|service| service.restart.covers(clean))
+    }
+
+    /// A service ended by itself and its policy says to start it again.
+    /// Record the exit, and come back to it after a wait that grows while it
+    /// keeps exiting. The rest of the stack is left alone, dependents
+    /// included, the same as when an operator restarts a service.
+    async fn respawn_later(&self, steady: &mut Steady, idx: usize, status: anyhow::Result<Exit>) {
+        let mut managed = steady.children.remove(idx);
+        let name = managed.name.clone();
+        let how = match &status {
+            Ok(status) => status.to_string(),
+            Err(err) => format!("wait failed: {err}"),
+        };
+
+        // Whatever was probing the instance is probing nothing now, and a
+        // client still waiting on that probe has its answer.
+        if let Some(probe) = steady.watching.remove(&name) {
+            probe.abort();
+        }
+        if steady
+            .inflight
+            .get(&name)
+            .is_some_and(|entry| !entry.holds_the_service())
+        {
+            if let Some(Task::Probe(probe)) = steady
+                .inflight
+                .get_mut(&name)
+                .and_then(|entry| entry.task.take())
+            {
+                probe.abort();
+            }
+            steady.settle(&name, Err(format!("'{name}' exited ({how})")));
+        }
+
+        self.bus.emit(Event::ServiceExited {
+            name: name.clone(),
+            status: match &status {
+                Ok(status) => status.to_string(),
+                Err(_) => "unknown".to_string(),
+            },
+        });
+        drain_io(&mut managed.io_tasks).await;
+        dump_tail(&self.bus, &name, &managed.tail);
+
+        let crashes = steady.crashes.entry(name.clone()).or_insert(0);
+        if managed.started.elapsed() >= RESPAWN_STABLE {
+            *crashes = 0;
+        }
+        let delay = respawn_delay(*crashes);
+        *crashes += 1;
+        event!(
+            self.bus,
+            "arig: service '{name}' exited ({how}); restarting in {}",
+            humantime::format_duration(delay),
+        );
+        self.arm_respawn(steady, name, delay);
+    }
+
+    /// Schedule a restart, replacing any already scheduled for the service.
+    fn arm_respawn(&self, steady: &mut Steady, name: String, delay: Duration) {
+        let generation = steady.next_seq;
+        steady.next_seq += 1;
+        steady.respawns.insert(name.clone(), generation);
+
+        let msg_tx = self.msg_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = msg_tx.send(KernelMsg::Respawn { name, generation });
+        });
+    }
+
+    /// The wait is over: start the service again, unless something has
+    /// overtaken the restart in the meantime.
+    async fn respawn(&self, steady: &mut Steady, name: String, generation: Seq) {
+        if steady.respawns.get(&name) != Some(&generation) {
+            return;
+        }
+        // A build is under way on it, or an operator's restart. Whichever it
+        // is may or may not leave the service running, so look again later
+        // instead of assuming.
+        if steady
+            .inflight
+            .get(&name)
+            .is_some_and(InFlight::holds_the_service)
+        {
+            self.arm_respawn(steady, name, RESPAWN_RETRY);
+            return;
+        }
+        steady.respawns.remove(&name);
+        if steady.children.iter().any(|c| c.name == name) {
+            return;
+        }
+
+        // The same path `arig start --no-wait` takes, so the config is read
+        // again and the probe runs. It answers before it returns.
+        let (reply, mut answer) = oneshot::channel();
+        let req = LifecycleReq::Start {
+            service: name.clone(),
+            no_wait: true,
+        };
+        self.accept(steady, req, reply).await;
+        if let Ok(Err(reason)) = answer.try_recv() {
+            let crashes = steady.crashes.entry(name.clone()).or_insert(0);
+            let delay = respawn_delay(*crashes);
+            *crashes += 1;
+            event!(
+                self.bus,
+                "arig: cannot restart '{name}' ({reason}); trying again in {}",
+                humantime::format_duration(delay),
+            );
+            self.arm_respawn(steady, name, delay);
+        }
+    }
+
     /// `down` wins over anything in flight. A probe nobody is waiting for is
     /// abandoned; a stop already under way is waited out, so its service is
     /// gone before the supervisor is.
@@ -837,6 +993,7 @@ impl Kernel {
     async fn handle(&self, steady: &mut Steady, message: KernelMsg) {
         match message {
             KernelMsg::Lifecycle { req, reply } => self.accept(steady, req, reply).await,
+            KernelMsg::Respawn { name, generation } => self.respawn(steady, name, generation).await,
             KernelMsg::StopFinished { name, seq } => {
                 if !steady.is_current(&name, seq) {
                     return;
@@ -881,6 +1038,16 @@ impl Kernel {
         reply: oneshot::Sender<Result<(), String>>,
     ) {
         let name = req.service().to_string();
+        // A service that exited and is waiting to be started again is not
+        // running, but stopping it still means something: call the restart
+        // off.
+        if matches!(req, LifecycleReq::Stop { .. }) && steady.respawns.remove(&name).is_some() {
+            self.bus.emit(Event::StopRequested { name: name.clone() });
+            self.bus.emit(Event::ServiceStopped { name: name.clone() });
+            event!(self.bus, "arig: '{name}' will not be restarted");
+            let _ = reply.send(Ok(()));
+            return;
+        }
         // Everything a command needs from the config is read here, while the
         // running instance is still untouched, so a bad edit is refused
         // rather than acted on halfway.
@@ -922,6 +1089,11 @@ impl Kernel {
             if let Some(reply) = previous.reply.take() {
                 let _ = reply.send(Err(format!("superseded by a later command on '{name}'")));
             }
+        }
+        // A command that starts the service has done what a pending restart
+        // was going to.
+        if plan.contains(&Phase::Start) {
+            steady.respawns.remove(&name);
         }
         let seq = steady.next_seq;
         steady.next_seq += 1;
@@ -1077,8 +1249,9 @@ impl Kernel {
                     return;
                 }
                 Phase::Stop => {
-                    self.stop_phase(steady, name);
-                    return;
+                    if self.stop_phase(steady, name) {
+                        return;
+                    }
                 }
                 Phase::Start => match self.start_phase(steady, name).await {
                     Err(reason) => {
@@ -1159,10 +1332,13 @@ impl Kernel {
     /// Hand one service to a task that stops it. It leaves the children on the
     /// way out, so the loop's teardown-on-exit never sees the exit that is
     /// about to happen.
-    fn stop_phase(&self, steady: &mut Steady, name: &str) {
+    ///
+    /// `false` means there was nothing to stop and the command can move on:
+    /// the service was running when the command was accepted and has exited
+    /// since, which is what this phase was for.
+    fn stop_phase(&self, steady: &mut Steady, name: &str) -> bool {
         let Some(idx) = steady.children.iter().position(|c| c.name == name) else {
-            steady.settle(name, Err(format!("'{name}' is not running")));
-            return;
+            return false;
         };
         let mut managed = steady.children.remove(idx);
         if let Some(probe) = steady.watching.remove(name) {
@@ -1197,6 +1373,7 @@ impl Kernel {
         if let Some(entry) = steady.inflight.get_mut(name) {
             entry.task = Some(Task::Work(task));
         }
+        true
     }
 
     /// Spawn one service again, from the definition read when the command was
@@ -1258,6 +1435,14 @@ impl Kernel {
         }
         Ok(Started::Probing)
     }
+}
+
+/// How long to wait before starting a service again, given how many times in
+/// a row it has already exited.
+fn respawn_delay(crashes: u32) -> Duration {
+    RESPAWN_BASE
+        .saturating_mul(2u32.saturating_pow(crashes))
+        .min(RESPAWN_CEILING)
 }
 
 /// Wait for the first of the children to exit. `select_all` panics on an empty
@@ -2005,6 +2190,7 @@ mod tests {
             ready,
             timeout: None,
             shutdown: None,
+            restart: Default::default(),
         }
     }
 
@@ -2055,6 +2241,8 @@ mod tests {
         build_timeout: Duration,
         /// Holds the crasher's exit until the test releases it.
         crash_gate: Option<Arc<tokio::sync::Notify>>,
+        /// The `restart:` policy every service is declared with.
+        restart: RestartPolicy,
     }
 
     /// What a run left behind.
@@ -2139,6 +2327,9 @@ mod tests {
                         (name.to_string(), service(deps, block))
                     })
                     .collect();
+                for service in config.values_mut() {
+                    service.restart = setup.restart;
+                }
                 for name in &setup.oneshots {
                     config
                         .get_mut(name)
@@ -3465,6 +3656,149 @@ mod tests {
 
     /// Deliberate stops are the exception; a service ending on its own still
     /// takes the stack with it.
+    /// How many times the runtime has been asked to spawn `service`.
+    fn spawn_count(stack: &Stack, service: &str) -> usize {
+        let prefix = format!("{service} ");
+        stack
+            .spawns()
+            .iter()
+            .filter(|spawn| spawn.starts_with(&prefix))
+            .count()
+    }
+
+    /// Wait on the real clock, which is what the wait before a restart runs
+    /// on. Bounded so a regression fails the test rather than hanging it.
+    async fn eventually(
+        stack: &mut Stack,
+        what: &str,
+        mut condition: impl FnMut(&mut Stack) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition(stack) {
+            assert!(Instant::now() < deadline, "the stack never reached: {what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_service_that_fails_is_started_again_when_its_policy_says_so() {
+        let crash_gate = Arc::new(tokio::sync::Notify::new());
+        let crash = crash_gate.clone();
+        let ran = with_stack(
+            &[("db", &[]), ("api", &["db"])],
+            Setup {
+                crashes: Some("api".to_string()),
+                crash_gate: Some(crash_gate),
+                restart: RestartPolicy::OnFailure,
+                ..Setup::default()
+            },
+            async |stack| {
+                crash.notify_one();
+
+                eventually(stack, "'api' running again", |s| {
+                    spawn_count(s, "api") == 2 && s.row("api").status == "running"
+                })
+                .await;
+
+                assert_eq!(stack.row("api").restarts, 1);
+                assert!(stack.is_running(), "the stack stays up");
+                assert!(stack.stops().is_empty(), "nothing else is touched");
+            },
+        )
+        .await;
+
+        assert!(
+            ran.lines()
+                .iter()
+                .any(|line| line.contains("'api' exited (exit code 1); restarting in")),
+            "the exit and the restart are reported, got: {:?}",
+            ran.lines()
+        );
+        ran.result.expect("clean shutdown");
+    }
+
+    /// Between the exit and the restart the service is not running, and an
+    /// operator who stops it then means for it to stay that way.
+    #[tokio::test]
+    async fn stopping_a_service_that_is_waiting_to_restart_calls_the_restart_off() {
+        let crash_gate = Arc::new(tokio::sync::Notify::new());
+        let crash = crash_gate.clone();
+        let ran = with_stack(
+            &[("api", &[])],
+            Setup {
+                crashes: Some("api".to_string()),
+                crash_gate: Some(crash_gate),
+                restart: RestartPolicy::Always,
+                ..Setup::default()
+            },
+            async |stack| {
+                crash.notify_one();
+                stack
+                    .until("'api' exited", |s| s.row("api").status != "running")
+                    .await;
+
+                stack
+                    .command(stop("api"))
+                    .await
+                    .expect("stopping a service that is waiting to restart");
+
+                // Well past the wait it was given.
+                tokio::time::sleep(RESPAWN_BASE * 3).await;
+                assert_eq!(spawn_count(stack, "api"), 1);
+                assert_eq!(stack.row("api").status, "stopped");
+                assert_eq!(stack.row("api").desired.as_deref(), Some("stopped"));
+                assert!(stack.is_running(), "the supervisor stays up");
+            },
+        )
+        .await;
+
+        ran.result.expect("clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_oneshot_with_a_restart_policy_is_rejected_before_anything_starts() {
+        let mut stack = build(
+            &[("migrate", &[])],
+            Setup {
+                oneshots: vec!["migrate".to_string()],
+                restart: RestartPolicy::Always,
+                ..Setup::default()
+            },
+        );
+        let kernel = stack.kernel.take().expect("kernel");
+        let msg_rx = stack.msg_rx.take().expect("command channel");
+
+        let err = kernel
+            .run(msg_rx)
+            .await
+            .expect_err("a oneshot cannot be restarted");
+
+        assert!(
+            err.to_string().contains("restart applies to long-running"),
+            "got: {err}"
+        );
+        assert!(stack.spawns().is_empty(), "nothing was spawned");
+    }
+
+    #[test]
+    fn the_wait_before_a_restart_doubles_up_to_a_ceiling() {
+        assert_eq!(respawn_delay(0), RESPAWN_BASE);
+        assert_eq!(respawn_delay(1), RESPAWN_BASE * 2);
+        assert_eq!(respawn_delay(3), RESPAWN_BASE * 8);
+        assert_eq!(respawn_delay(20), RESPAWN_CEILING);
+        assert_eq!(respawn_delay(u32::MAX), RESPAWN_CEILING);
+    }
+
+    #[test]
+    fn a_policy_decides_which_exits_it_restarts_after() {
+        assert!(!RestartPolicy::Never.covers(false));
+        assert!(!RestartPolicy::Never.covers(true));
+        assert!(RestartPolicy::OnFailure.covers(false));
+        assert!(!RestartPolicy::OnFailure.covers(true));
+        assert!(RestartPolicy::Always.covers(false));
+        assert!(RestartPolicy::Always.covers(true));
+    }
+
     #[tokio::test]
     async fn an_unexpected_exit_still_takes_the_stack_down() {
         let ran = with_stack(

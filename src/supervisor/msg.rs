@@ -77,6 +77,13 @@ pub enum KernelMsg {
         seq: Seq,
         result: Result<(), String>,
     },
+    /// The wait before starting a service again after it exited is over.
+    Respawn {
+        name: String,
+        /// Which exit this follows. One from an exit that has since been
+        /// overtaken, by a later exit or by an operator, is dropped.
+        generation: Seq,
+    },
     /// A build the kernel started has ended.
     BuildFinished {
         name: String,
