@@ -252,12 +252,31 @@ pub async fn connect(endpoint: &Endpoint) -> Result<Stream> {
         .with_context(|| format!("connect {}", endpoint.address))
 }
 
+/// What opening a named pipe fails with while every instance of it is taken.
+/// The supervisor creates the next instance as it accepts a client, so there
+/// is a moment after each connection when the pipe exists and cannot be
+/// opened. A client arriving then, straight after another, has to try again.
+#[cfg(windows)]
+const ERROR_PIPE_BUSY: i32 = 231;
+
+/// How long a client keeps trying a busy pipe before giving up on it.
+#[cfg(windows)]
+const PIPE_BUSY_WAIT: Duration = Duration::from_secs(5);
+
 #[cfg(windows)]
 pub async fn connect(endpoint: &Endpoint) -> Result<Stream> {
     use tokio::net::windows::named_pipe::ClientOptions;
-    ClientOptions::new()
-        .open(&endpoint.address)
-        .with_context(|| format!("connect {}", endpoint.address))
+    let deadline = Instant::now() + PIPE_BUSY_WAIT;
+    loop {
+        match ClientOptions::new().open(&endpoint.address) {
+            Err(err)
+                if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            opened => return opened.with_context(|| format!("connect {}", endpoint.address)),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -270,7 +289,11 @@ pub async fn probe(endpoint: &Endpoint) -> bool {
 #[cfg(windows)]
 pub async fn probe(endpoint: &Endpoint) -> bool {
     use tokio::net::windows::named_pipe::ClientOptions;
-    ClientOptions::new().open(&endpoint.address).is_ok()
+    match ClientOptions::new().open(&endpoint.address) {
+        Ok(_) => true,
+        // Busy is still there: something is serving the pipe.
+        Err(err) => err.raw_os_error() == Some(ERROR_PIPE_BUSY),
+    }
 }
 
 pub async fn wait_ready(endpoint: &Endpoint, timeout: Duration) -> Result<()> {

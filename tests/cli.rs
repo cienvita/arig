@@ -40,6 +40,68 @@ fn up_exits_nonzero_when_a_oneshot_fails() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn json(output: &std::process::Output) -> serde_json::Value {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|err| panic!("stdout must be one json object ({err}), got: {stdout}"))
+}
+
+#[test]
+fn a_failure_is_reported_as_json_when_json_was_asked_for() {
+    let dir = workspace("json-failure", "services: {}\n");
+
+    let output = arig(&dir)
+        .args(["ps", "--format", "json"])
+        .output()
+        .expect("run arig ps");
+
+    assert!(!output.status.success(), "no supervisor is a failure");
+    let answer = json(&output);
+    assert_eq!(answer["ok"], false);
+    let error = answer["error"].as_str().expect("an error string");
+    assert!(error.contains("no supervisor"), "got: {error}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ps_lists_the_services_as_json() {
+    // Something that stays up under either system shell.
+    let idle = if cfg!(windows) {
+        "ping -n 60 127.0.0.1 > NUL"
+    } else {
+        "sleep 300"
+    };
+    let dir = workspace(
+        "json-ps",
+        &format!("services:\n  sleeper:\n    command: {idle}\n"),
+    );
+    // Captured on purpose: `up -d` has to let go of its caller's pipes, or
+    // this read lasts as long as the supervisor does.
+    let up = arig(&dir).args(["up", "-d"]).output().expect("run arig up");
+    assert!(
+        up.status.success(),
+        "up -d failed: {}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+
+    let ps = arig(&dir)
+        .args(["--format", "json", "ps"])
+        .output()
+        .expect("run arig ps");
+    let down = arig(&dir)
+        .args(["down", "--format", "json"])
+        .output()
+        .expect("run arig down");
+
+    assert!(ps.status.success(), "ps failed");
+    let answer = json(&ps);
+    assert_eq!(answer["ok"], true);
+    assert_eq!(answer["services"][0]["name"], "sleeper");
+    assert_eq!(answer["services"][0]["status"], "running");
+    assert_eq!(json(&down), serde_json::json!({"ok": true}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn sigterm_stops_the_services_before_the_supervisor_exits() {

@@ -21,6 +21,7 @@ pub fn spawn_detached(cmd: &mut std::process::Command) -> anyhow::Result<std::pr
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x01000000;
     const ERROR_ACCESS_DENIED: i32 = 5;
 
+    withhold_std_handles();
     cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
     match cmd.spawn() {
         Ok(c) => Ok(c),
@@ -37,6 +38,35 @@ pub fn spawn_detached(cmd: &mut std::process::Command) -> anyhow::Result<std::pr
                 .context("spawn detached supervisor (no breakaway)")
         }
         Err(e) => Err(anyhow::Error::new(e).context("spawn detached supervisor")),
+    }
+}
+
+/// Stop this process's own stdin, stdout and stderr from being inherited.
+///
+/// A child is given the handles it is told to use, and every other
+/// inheritable handle its parent holds as well. Ours are inheritable, having
+/// been inherited, so a detached supervisor would hold the pipes of whoever
+/// ran `arig up -d` for as long as it lives, and a caller reading our output
+/// to the end, a script or a CI step, would wait on the supervisor instead of
+/// on us. This process is about to exit and spawns nothing else.
+#[cfg(windows)]
+fn withhold_std_handles() {
+    use windows_sys::Win32::Foundation::{
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        unsafe {
+            let handle = GetStdHandle(which);
+            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                // A failure leaves the handle as it was, which is no worse
+                // than not having tried.
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
     }
 }
 

@@ -86,6 +86,11 @@ something to say; `NOTE` marks a row whose dependency is no longer running.
 
 `arig down` stops everything.
 
+`--format json` makes the commands that talk to a running supervisor (`ps`,
+`wait`, `down`, `stop`, `start`, `restart`, `build`) print one JSON object on
+stdout instead of text: `{"ok":true}`, with a `services` array for `ps`, or
+`{"ok":false,"error":"..."}` and a non-zero exit on failure.
+
 `arig stop <service>` stops one service and leaves the rest running. It returns
 once the service is actually gone.
 
@@ -150,7 +155,7 @@ Near-term:
 
 Command surface:
 - [x] Implement `arig down`
-- [ ] `--format json` structured output
+- [x] `--format json` structured output
 - [x] Single-service `stop`, `start`, `restart`, `build`, see
       [docs/service-lifecycle.md](docs/service-lifecycle.md)
 - [ ] Single-service `status`, `logs`, `env`
