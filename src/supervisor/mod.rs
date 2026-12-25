@@ -494,7 +494,9 @@ impl Kernel {
                     depends_on,
                 });
                 event!(bus, "arig: building '{name}'");
-                let result = run_build(&bus, runner.as_ref(), &name, &plan, shutdown).await;
+                let what = format!("build for '{name}'");
+                let result =
+                    run_to_exit(&bus, runner.as_ref(), &name, &plan, shutdown, &what).await;
                 bus.emit(Event::BuildFinished { name });
                 result
             }
@@ -1056,9 +1058,12 @@ impl Kernel {
                 true => Some(self.prepare(&name)?),
                 false => None,
             };
-            let build = match plan.contains(&Phase::Build) {
-                true => Some(self.build_of(&name)?),
-                false => None,
+            let build = if plan.contains(&Phase::Build) {
+                Some(self.build_of(&name)?)
+            } else if plan.contains(&Phase::Run) {
+                Some(self.oneshot_of(&name)?)
+            } else {
+                None
             };
             Ok((plan, spec, build))
         });
@@ -1120,10 +1125,20 @@ impl Kernel {
         let Some(service) = self.config.services.get(name) else {
             return Err(format!("no service '{name}' in this stack"));
         };
-        if service.service_type == ServiceType::Oneshot {
-            return Err(format!(
-                "'{name}' is a oneshot; lifecycle commands apply to long-running services"
-            ));
+        let oneshot = service.service_type == ServiceType::Oneshot;
+        match req {
+            LifecycleReq::Run { .. } if !oneshot => {
+                return Err(format!(
+                    "'{name}' is a long-running service; `run` applies to oneshots"
+                ));
+            }
+            LifecycleReq::Run { .. } => {}
+            _ if oneshot => {
+                return Err(format!(
+                    "'{name}' is a oneshot; lifecycle commands apply to long-running services"
+                ));
+            }
+            _ => {}
         }
         if steady
             .inflight
@@ -1143,6 +1158,7 @@ impl Kernel {
             // build first, stop second, so the service is down for as little
             // as possible.
             LifecycleReq::Build { .. } => Ok(VecDeque::from([Phase::Build])),
+            LifecycleReq::Run { .. } => Ok(VecDeque::from([Phase::Run])),
             // A restart of something already stopped is a start: what was
             // asked for is that it ends up running.
             LifecycleReq::Restart { build, .. } => {
@@ -1170,6 +1186,17 @@ impl Kernel {
         runtime
             .build(&spec)
             .ok_or_else(|| format!("'{name}' has no build: command"))
+    }
+
+    /// The oneshot a `run` would run, read again from the config and checked
+    /// against its runtime the way a start is.
+    fn oneshot_of(&self, name: &str) -> Result<ServiceConfig, String> {
+        let spec = self.reload(name)?;
+        self.registry
+            .runtime(&spec.runtime)
+            .and_then(|runtime| runtime.validate(name, &spec))
+            .map_err(|err| err.to_string())?;
+        Ok(spec)
     }
 
     /// Read one service's definition again, so a start after an edit runs what
@@ -1248,6 +1275,10 @@ impl Kernel {
                     self.build_phase(steady, name);
                     return;
                 }
+                Phase::Run => {
+                    self.run_phase(steady, name);
+                    return;
+                }
                 Phase::Stop => {
                     if self.stop_phase(steady, name) {
                         return;
@@ -1313,12 +1344,63 @@ impl Kernel {
         let shutdown = self.shutdown_rx.clone();
         let building = name.to_string();
         let task = tokio::spawn(async move {
-            let result = run_build(&bus, runtime.as_ref(), &building, &plan, shutdown).await;
+            let what = format!("build for '{building}'");
+            let result =
+                run_to_exit(&bus, runtime.as_ref(), &building, &plan, shutdown, &what).await;
             bus.emit(Event::BuildFinished {
                 name: building.clone(),
             });
             let _ = msg_tx.send(KernelMsg::BuildFinished {
                 name: building,
+                seq,
+                result,
+            });
+        });
+
+        if let Some(entry) = steady.inflight.get_mut(name) {
+            entry.task = Some(Task::Work(task));
+        }
+    }
+
+    /// Hand a oneshot to a task that runs it to completion, the way a build
+    /// is run and with the same plumbing: its output goes to the logs under
+    /// its own name, and its exit decides the command. Nothing else in the
+    /// stack is touched, and nothing checks that what it depends on is up.
+    fn run_phase(&self, steady: &mut Steady, name: &str) {
+        let spec = match steady
+            .inflight
+            .get_mut(name)
+            .and_then(|entry| entry.build.take())
+        {
+            Some(spec) => spec,
+            None => match self.oneshot_of(name) {
+                Ok(spec) => spec,
+                Err(reason) => {
+                    steady.settle(name, Err(reason));
+                    return;
+                }
+            },
+        };
+        let runtime = match self.registry.runtime(&spec.runtime) {
+            Ok(runtime) => runtime.clone(),
+            Err(err) => {
+                steady.settle(name, Err(err.to_string()));
+                return;
+            }
+        };
+        event!(self.bus, "arig: running oneshot '{name}'");
+
+        let seq = steady.seq_of(name);
+        let bus = self.bus.clone();
+        let msg_tx = self.msg_tx.clone();
+        let shutdown = self.shutdown_rx.clone();
+        let running = name.to_string();
+        let what = format!("oneshot '{name}'");
+        let task = tokio::spawn(async move {
+            let result =
+                run_to_exit(&bus, runtime.as_ref(), &running, &spec, shutdown, &what).await;
+            let _ = msg_tx.send(KernelMsg::BuildFinished {
+                name: running,
                 seq,
                 result,
             });
@@ -1698,6 +1780,10 @@ async fn handle_client(
             let req = LifecycleReq::Build { service };
             let _ = protocol::write_response(&mut wr, &lifecycle(&state, &msg_tx, req).await).await;
         }
+        protocol::Request::Run { service } => {
+            let req = LifecycleReq::Run { service };
+            let _ = protocol::write_response(&mut wr, &lifecycle(&state, &msg_tx, req).await).await;
+        }
     }
 }
 
@@ -1807,20 +1893,23 @@ async fn oneshot_heartbeat(bus: Bus, name: String, last_output: LastOutput) {
     }
 }
 
-/// Run one build to completion. It gets the log plumbing and the heartbeat a
-/// oneshot gets, since it is one: a long quiet build must not read as hung,
-/// and its output belongs in the logs under the service's own name.
-async fn run_build(
+/// Run one build, or one oneshot asked for by `arig run`, to completion. A
+/// build gets the log plumbing and the heartbeat a oneshot gets, since it is
+/// one: a long quiet build must not read as hung, and its output belongs in
+/// the logs under the service's own name. `what` names the thing being run in
+/// what is reported, e.g. "build for 'api'".
+async fn run_to_exit(
     bus: &Bus,
     runtime: &dyn crate::runtime::Runtime,
     name: &str,
     plan: &ServiceConfig,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    what: &str,
 ) -> Result<(), String> {
     let mut spawned = runtime
         .spawn(name, plan)
         .await
-        .map_err(|err| format!("cannot start the build for '{name}': {err}"))?;
+        .map_err(|err| format!("cannot start the {what}: {err}"))?;
 
     let tail = logs::new_tail();
     let last_output: LastOutput = Arc::new(Mutex::new(Instant::now()));
@@ -1844,19 +1933,19 @@ async fn run_build(
         spawned.handle.kill().await;
         drain_io(&mut io_tasks).await;
         return Err(format!(
-            "the build for '{name}' was stopped by the supervisor shutting down"
+            "the {what} was stopped by the supervisor shutting down"
         ));
     };
     drain_io(&mut io_tasks).await;
 
     match outcome {
         Ok(exit) if exit.success() => {
-            event!(bus, "arig: build for '{name}' finished");
+            event!(bus, "arig: {what} finished");
             Ok(())
         }
         Ok(exit) => {
             dump_tail(bus, name, &tail);
-            Err(format!("build for '{name}' failed ({exit})"))
+            Err(format!("{what} failed ({exit})"))
         }
         Err(err) => {
             dump_tail(bus, name, &tail);
@@ -2892,6 +2981,50 @@ mod tests {
 
         ran.result.expect("clean shutdown");
         assert_eq!(ran.stops, ["begin api", "finish api"]);
+    }
+
+    #[tokio::test]
+    async fn a_oneshot_can_be_run_again_once_the_stack_is_up() {
+        with_stack(
+            &[("migrate", &[]), ("api", &["migrate"])],
+            Setup {
+                oneshots: vec!["migrate".to_string()],
+                ..Setup::default()
+            },
+            async |stack| {
+                assert_eq!(spawn_count(stack, "migrate"), 1, "startup ran it once");
+
+                let req = LifecycleReq::Run {
+                    service: "migrate".to_string(),
+                };
+                stack.command(req).await.expect("run 'migrate'");
+
+                assert_eq!(spawn_count(stack, "migrate"), 2);
+                assert_eq!(spawn_count(stack, "api"), 1, "nothing else is touched");
+                assert!(stack.stops().is_empty());
+            },
+        )
+        .await
+        .result
+        .expect("clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_long_running_service_cannot_be_run() {
+        with_stack(&[("api", &[])], Setup::default(), async |stack| {
+            let req = LifecycleReq::Run {
+                service: "api".to_string(),
+            };
+            let refused = stack
+                .command(req)
+                .await
+                .expect_err("run applies to oneshots");
+            assert!(refused.contains("long-running"), "got: {refused}");
+            assert_eq!(spawn_count(stack, "api"), 1);
+        })
+        .await
+        .result
+        .expect("clean shutdown");
     }
 
     #[tokio::test]

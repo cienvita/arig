@@ -109,6 +109,11 @@ something to say; `NOTE` marks a row whose dependency is no longer running.
 
 `arig down` stops everything.
 
+`arig run <service>` runs a oneshot again against the stack that is up, and
+returns once it has exited, non-zero if it failed. Its output goes to the
+logs, where `arig logs <service>` reads it. Its definition is re-read from
+the config file. Nothing checks that what it depends on is running.
+
 `arig status <service>` prints that service's row of `ps`.
 
 `arig logs <service>` prints what the service wrote in the most recent
@@ -116,10 +121,10 @@ session, read from the log files, so it also works once the stack is down.
 `-n N` prints the last N lines and `-f` keeps printing as more arrives.
 
 `--format json` makes the commands that talk to a running supervisor (`ps`,
-`status`, `wait`, `down`, `stop`, `start`, `restart`, `build`) print one JSON
-object on stdout instead of text: `{"ok":true}`, with a `services` array for
-`ps` and `status`, or `{"ok":false,"error":"..."}` and a non-zero exit on
-failure.
+`status`, `wait`, `down`, `stop`, `start`, `restart`, `build`, `run`) print
+one JSON object on stdout instead of text: `{"ok":true}`, with a `services`
+array for `ps` and `status`, or `{"ok":false,"error":"..."}` and a non-zero
+exit on failure.
 
 `arig stop <service>` stops one service and leaves the rest running. It returns
 once the service is actually gone.
@@ -191,7 +196,8 @@ Command surface:
 - [x] Single-service `status`, `logs`
 - [ ] Single-service `env`
 - [x] Crash-restart policy
-- [ ] `arig run` for oneshots, watch mode
+- [x] `arig run` for oneshots
+- [ ] Watch mode
 
 Plugin platform:
 - [x] Docker runtime via bollard

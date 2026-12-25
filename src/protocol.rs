@@ -41,6 +41,8 @@ pub enum Request {
     },
     /// Run one service's build, without touching what is running.
     Build { service: String },
+    /// Run one oneshot again, and hold the connection until it has exited.
+    Run { service: String },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -212,6 +214,15 @@ mod tests {
         let reason = format!("{err:#}");
         assert!(reason.starts_with("parse request"), "got: {reason}");
         assert!(reason.contains("levitate"), "got: {reason}");
+    }
+
+    #[test]
+    fn a_run_request_names_its_oneshot_on_the_wire() {
+        let json = serde_json::to_string(&Request::Run {
+            service: "migrate".to_string(),
+        })
+        .expect("serialize");
+        assert_eq!(json, r#"{"op":"run","service":"migrate"}"#);
     }
 
     #[test]
