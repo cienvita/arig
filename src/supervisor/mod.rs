@@ -229,8 +229,9 @@ pub async fn up(
     {
         let tx = shutdown_tx.clone();
         let bus = bus.clone();
+        let asked_to_stop = stop_signal()?;
         tokio::spawn(async move {
-            let _ = signal::ctrl_c().await;
+            asked_to_stop.await;
             bus.emit(Event::ShutdownRequested);
             let _ = tx.send(true);
         });
@@ -286,6 +287,27 @@ pub async fn up(
     // lines emitted just before we return.
     bus.drain(&sinks, IO_DRAIN_TIMEOUT).await;
     result
+}
+
+/// Resolves on the first signal asking the supervisor to stop: ctrl-c, and on
+/// unix SIGTERM, which is what `timeout`, a CI runner cancelling a job and a
+/// service manager all send. Left unhandled it ends the supervisor outright
+/// and leaves everything it started running.
+///
+/// The SIGTERM handler is installed before this returns, not on first poll.
+fn stop_signal() -> anyhow::Result<impl Future<Output = ()> + Send> {
+    #[cfg(unix)]
+    let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())
+        .context("install SIGTERM handler")?;
+    Ok(async move {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+        #[cfg(not(unix))]
+        let _ = signal::ctrl_c().await;
+    })
 }
 
 impl Kernel {
@@ -2337,6 +2359,20 @@ mod tests {
             startup: stack.state.wait_startup().await,
             result,
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_asks_for_a_shutdown() {
+        // The handler is in place once this returns, so the signal below is
+        // caught rather than left to end the test process.
+        let asked_to_stop = stop_signal().expect("install handlers");
+        unsafe {
+            libc::raise(libc::SIGTERM);
+        }
+        tokio::time::timeout(Duration::from_secs(5), asked_to_stop)
+            .await
+            .expect("SIGTERM must resolve the stop signal");
     }
 
     #[tokio::test]
