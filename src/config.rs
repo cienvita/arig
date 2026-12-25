@@ -117,6 +117,9 @@ fn default_shutdown_timeout() -> Duration {
 pub struct ReadyProbe {
     /// TCP host:port to connect to. Probe passes when connect() succeeds.
     pub tcp: Option<String>,
+    /// URL to GET, e.g. "http://127.0.0.1:8080/healthz". Probe passes on a
+    /// status from 200 to 399. Plain http only.
+    pub http: Option<String>,
     /// Total time to keep retrying before giving up. e.g. "30s", "1m 30s".
     #[serde(default = "default_probe_timeout", with = "humantime_serde")]
     #[schemars(with = "String")]

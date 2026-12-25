@@ -2,6 +2,7 @@
 //! how long to keep at it, when to say something while it waits - and a probe
 //! owns one attempt against one service.
 
+pub mod http;
 pub mod tcp;
 
 use crate::config::ReadyProbe;

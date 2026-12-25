@@ -3,6 +3,7 @@
 
 use crate::config::ReadyProbe;
 use crate::event::Bus;
+use crate::probe::http::HttpProbe;
 use crate::probe::tcp::TcpProbe;
 use crate::probe::{Probe, ReadyCheck};
 use crate::runtime::Runtime;
@@ -39,6 +40,7 @@ impl Registry {
         registry.register(Arc::new(ProcessRuntime::new(bus.clone())));
         registry.register(Arc::new(DockerRuntime::new(bus.clone())));
         registry.register_probe(Arc::new(TcpProbe));
+        registry.register_probe(Arc::new(HttpProbe));
         registry.register_sink(Box::new(ConsoleSink));
         registry.register_sink(Box::new(FileSink::new(
             session_dir.to_path_buf(),
@@ -140,6 +142,7 @@ mod tests {
     fn spec(tcp: Option<&str>) -> ReadyProbe {
         ReadyProbe {
             tcp: tcp.map(|s| s.to_string()),
+            http: None,
             timeout: std::time::Duration::from_secs(60),
         }
     }
@@ -153,6 +156,34 @@ mod tests {
 
         assert_eq!(bound.kind, crate::probe::tcp::NAME);
         assert_eq!(bound.check.target(), "127.0.0.1:5432");
+    }
+
+    #[test]
+    fn an_http_block_resolves_to_the_http_probe() {
+        let block = ReadyProbe {
+            http: Some("http://127.0.0.1:8080/healthz".to_string()),
+            ..spec(None)
+        };
+        let bound = builtins()
+            .ready_check(&block)
+            .expect("resolve")
+            .expect("an http url selects a probe");
+
+        assert_eq!(bound.kind, crate::probe::http::NAME);
+        assert_eq!(bound.check.target(), "http://127.0.0.1:8080/healthz");
+    }
+
+    #[test]
+    fn a_block_with_both_a_tcp_address_and_an_http_url_is_rejected() {
+        let block = ReadyProbe {
+            http: Some("http://127.0.0.1:8080/".to_string()),
+            ..spec(Some("127.0.0.1:8080"))
+        };
+        let err = builtins()
+            .ready_check(&block)
+            .err()
+            .expect("a block must pick one probe");
+        assert!(err.to_string().contains("http, tcp"), "got: {err}");
     }
 
     #[test]

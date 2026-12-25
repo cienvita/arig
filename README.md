@@ -35,6 +35,17 @@ Reads `arig.yaml` in the current directory. Example:
         working_dir: ./api
         depends_on: [migrate]
 
+A `ready:` block holds a service's dependents back until it passes. `tcp:`
+passes once the address accepts a connection. `http:` passes once a GET on
+the URL answers with a status from 200 to 399; plain `http://` only. `timeout:`
+(default 1m) is how long to keep retrying before the start fails.
+
+    api:
+      command: cargo run
+      ready:
+        http: http://127.0.0.1:8080/healthz
+        timeout: 30s
+
 ## Commands
 
 `arig up` runs every service's `build:` before the first service starts, then
@@ -133,7 +144,7 @@ Near-term:
 - [x] `-C dir` flag (chdir before reading config)
 - [x] Resolve `working_dir` against the yaml file's directory
 - [x] TCP health checks with readiness gating
-- [ ] HTTP health checks
+- [x] HTTP health checks
 - [ ] Template rendering for `.arig/templates` -> `.arig/generated`
 - [ ] Dynamic env injection from dependency metadata
 

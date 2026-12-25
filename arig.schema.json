@@ -39,6 +39,13 @@
     "ReadyProbe": {
       "type": "object",
       "properties": {
+        "http": {
+          "description": "URL to GET, e.g. \"http://127.0.0.1:8080/healthz\". Probe passes on a\nstatus from 200 to 399. Plain http only.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "tcp": {
           "description": "TCP host:port to connect to. Probe passes when connect() succeeds.",
           "type": [
