@@ -2014,6 +2014,7 @@ mod tests {
     fn ready_block(timeout: Duration) -> ReadyProbe {
         ReadyProbe {
             tcp: Some("wherever:1".to_string()),
+            http: None,
             timeout,
         }
     }

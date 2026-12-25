@@ -62,6 +62,7 @@ mod tests {
     fn spec(tcp: Option<&str>) -> ReadyProbe {
         ReadyProbe {
             tcp: tcp.map(|s| s.to_string()),
+            http: None,
             timeout: Duration::from_secs(60),
         }
     }
