@@ -338,6 +338,8 @@ impl StateTracker {
                 if let Some(service) = services.iter_mut().find(|s| &s.name == name) {
                     service.state = ServiceState::Exited(status.clone());
                     service.started_at = None;
+                    // The process is gone, and its pid may be anything's now.
+                    service.pid = None;
                 }
             }
             _ => {}
@@ -578,6 +580,21 @@ mod tests {
         tracker.finish_startup(Startup::Failed("too late".to_string()));
 
         assert_eq!(tracker.wait_startup().await, Startup::Ready);
+    }
+
+    #[test]
+    fn a_service_that_exited_no_longer_reports_a_pid() {
+        let tracker = StateTracker::default();
+
+        tracker.apply(&started("api", 0, ServiceKind::Service, 11));
+        tracker.apply(&Event::ServiceExited {
+            name: "api".to_string(),
+            status: "exit code 1".to_string(),
+        });
+
+        let row = &tracker.snapshot()[0];
+        assert_eq!(row.status, "exit code 1");
+        assert_eq!(row.pid, None);
     }
 
     #[test]
