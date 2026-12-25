@@ -58,6 +58,10 @@ struct Steady {
     /// One entry per service with a command in flight. A second command for
     /// the same service is refused rather than queued.
     inflight: HashMap<String, InFlight>,
+    /// Readiness probes whose command was taken over by one that leaves the
+    /// instance alone. They report on the bus by themselves, and are kept
+    /// here only so that stopping the instance stops its probe.
+    watching: HashMap<String, tokio::task::JoinHandle<()>>,
     /// Handed to each command as it is accepted, so a phase reporting back
     /// late can be told from the one running now.
     next_seq: Seq,
@@ -716,6 +720,7 @@ impl Kernel {
                 .flat_map(|(idx, wave)| wave.iter().map(move |name| (name.clone(), idx)))
                 .collect(),
             inflight: HashMap::new(),
+            watching: HashMap::new(),
             next_seq: 0,
         };
         self.steady_state(&mut steady, msg_rx).await
@@ -824,6 +829,9 @@ impl Kernel {
                 let _ = reply.send(Err("the supervisor is shutting down".to_string()));
             }
         }
+        for (_, probe) in steady.watching.drain() {
+            probe.abort();
+        }
     }
 
     async fn handle(&self, steady: &mut Steady, message: KernelMsg) {
@@ -899,9 +907,17 @@ impl Kernel {
         // the service over. A client still waiting on the old one hears why:
         // it may have given up on its own timeout long ago, and the probe it
         // left behind must not lock the service out of every later command.
+        //
+        // The probe itself is only stopped by a command that replaces the
+        // instance it is probing. A build leaves that instance running, and
+        // nothing else would ever report it ready.
         if let Some(mut previous) = steady.inflight.remove(&name) {
             if let Some(Task::Probe(task)) = previous.task.take() {
-                task.abort();
+                if plan.contains(&Phase::Stop) {
+                    task.abort();
+                } else {
+                    steady.watching.insert(name.clone(), task);
+                }
             }
             if let Some(reply) = previous.reply.take() {
                 let _ = reply.send(Err(format!("superseded by a later command on '{name}'")));
@@ -1149,6 +1165,9 @@ impl Kernel {
             return;
         };
         let mut managed = steady.children.remove(idx);
+        if let Some(probe) = steady.watching.remove(name) {
+            probe.abort();
+        }
         self.bus.emit(Event::StopRequested {
             name: name.to_string(),
         });
@@ -2917,6 +2936,58 @@ mod tests {
         .await;
 
         ran.result.expect("clean shutdown");
+    }
+
+    /// A build leaves the running instance alone, so the probe a `--no-wait`
+    /// start left behind has to survive it: nothing else reports that
+    /// instance ready.
+    #[tokio::test]
+    async fn a_build_does_not_abandon_the_probe_it_takes_over() {
+        let path = temp_config(
+            "probe-takeover",
+            "services:\n  api:\n    command: run\n    build: make\n    ready:\n      tcp: wherever:1\n      timeout: 60s\n",
+        );
+        let probe = Arc::new(FakeProbe::new(true));
+        let switch = probe.switch();
+        let ran = with_stack(
+            &[],
+            Setup {
+                config_file: Some(path.clone()),
+                probe: Some(probe),
+                no_build: true,
+                ..Setup::default()
+            },
+            async |stack| {
+                stack.command(stop("api")).await.expect("stop 'api'");
+                switch.store(false, Ordering::SeqCst);
+                let req = LifecycleReq::Start {
+                    service: "api".to_string(),
+                    no_wait: true,
+                };
+                stack
+                    .command(req)
+                    .await
+                    .expect("start 'api' without waiting");
+
+                stack.command(build_only("api")).await.expect("build 'api'");
+                assert_eq!(stack.row("api").ready, crate::protocol::Readiness::Pending);
+
+                // The probe retries on a real clock, so give it a few rounds.
+                switch.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + PROBE_INTERVAL * 5;
+                while stack.row("api").ready != crate::protocol::Readiness::Ready {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the probe was abandoned by the build"
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            },
+        )
+        .await;
+
+        ran.result.expect("clean shutdown");
+        let _ = std::fs::remove_dir_all(path.parent().expect("config dir"));
     }
 
     /// A config file only this test writes to, so the edits below are visible
