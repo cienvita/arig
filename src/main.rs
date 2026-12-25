@@ -112,6 +112,14 @@ enum Commands {
         #[arg(long, default_value = "2m", value_parser = humantime::parse_duration)]
         timeout: std::time::Duration,
     },
+    /// Run one oneshot again, against the stack that is up
+    Run {
+        /// Oneshot to run
+        service: String,
+        /// Give up waiting for it to exit after this long, e.g. "30s", "5m"
+        #[arg(long, default_value = "10m", value_parser = humantime::parse_duration)]
+        timeout: std::time::Duration,
+    },
     /// Show one service's row of `ps`
     Status {
         /// Service to report on
@@ -270,6 +278,10 @@ async fn run(cli: Cli) -> anyhow::Result<Option<Done>> {
         Commands::Down => {
             let cwd = std::env::current_dir()?;
             client::down(&cwd).await.map(Some)
+        }
+        Commands::Run { service, timeout } => {
+            let cwd = std::env::current_dir()?;
+            client::run(&cwd, &service, timeout).await.map(Some)
         }
         Commands::Status { service } => {
             let cwd = std::env::current_dir()?;

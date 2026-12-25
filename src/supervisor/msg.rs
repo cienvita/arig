@@ -22,6 +22,11 @@ pub enum LifecycleReq {
     Build {
         service: String,
     },
+    /// Run a oneshot again. The one command that takes a oneshot, and it
+    /// takes nothing else.
+    Run {
+        service: String,
+    },
 }
 
 impl LifecycleReq {
@@ -30,7 +35,8 @@ impl LifecycleReq {
             LifecycleReq::Stop { service }
             | LifecycleReq::Start { service, .. }
             | LifecycleReq::Restart { service, .. }
-            | LifecycleReq::Build { service } => service,
+            | LifecycleReq::Build { service }
+            | LifecycleReq::Run { service } => service,
         }
     }
 
@@ -38,7 +44,9 @@ impl LifecycleReq {
     /// rather than once its readiness probe has passed.
     pub fn no_wait(&self) -> bool {
         match self {
-            LifecycleReq::Stop { .. } | LifecycleReq::Build { .. } => false,
+            LifecycleReq::Stop { .. } | LifecycleReq::Build { .. } | LifecycleReq::Run { .. } => {
+                false
+            }
             LifecycleReq::Start { no_wait, .. } | LifecycleReq::Restart { no_wait, .. } => *no_wait,
         }
     }
@@ -49,6 +57,8 @@ impl LifecycleReq {
 #[derive(PartialEq, Eq)]
 pub enum Phase {
     Build,
+    /// Run a oneshot to completion.
+    Run,
     Stop,
     Start,
 }
@@ -84,7 +94,7 @@ pub enum KernelMsg {
         /// overtaken, by a later exit or by an operator, is dropped.
         generation: Seq,
     },
-    /// A build the kernel started has ended.
+    /// A build the kernel started has ended, or a oneshot it was asked to run.
     BuildFinished {
         name: String,
         seq: Seq,

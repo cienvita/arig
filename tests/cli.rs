@@ -150,6 +150,57 @@ fn logs_prints_what_a_service_wrote_after_the_stack_is_gone() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn run_runs_a_oneshot_again_against_a_running_stack() {
+    let idle = if cfg!(windows) {
+        "ping -n 60 127.0.0.1 > NUL"
+    } else {
+        "sleep 300"
+    };
+    let dir = workspace(
+        "run",
+        &format!(
+            "services:\n  talker:\n    command: echo hello\n    type: oneshot\n  sleeper:\n    command: {idle}\n    depends_on: [talker]\n"
+        ),
+    );
+    let up = arig(&dir).args(["up", "-d"]).output().expect("run arig up");
+    assert!(
+        up.status.success(),
+        "up -d failed: {}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+    let wait = arig(&dir).arg("wait").output().expect("run arig wait");
+
+    let run = arig(&dir)
+        .args(["run", "talker"])
+        .output()
+        .expect("run arig run");
+    let refused = arig(&dir)
+        .args(["run", "sleeper"])
+        .output()
+        .expect("run arig run");
+    let logs = arig(&dir)
+        .args(["logs", "talker"])
+        .output()
+        .expect("run arig logs");
+    let down = arig(&dir).arg("down").output().expect("run arig down");
+
+    assert!(wait.status.success(), "wait failed");
+    assert!(
+        run.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(!refused.status.success(), "a service is not a oneshot");
+    let said: Vec<String> = String::from_utf8_lossy(&logs.stdout)
+        .lines()
+        .map(|line| line.trim_end().to_string())
+        .collect();
+    assert_eq!(said, ["hello", "hello"], "once at startup, once on demand");
+    assert!(down.status.success(), "down failed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn sigterm_stops_the_services_before_the_supervisor_exits() {

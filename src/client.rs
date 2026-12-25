@@ -140,6 +140,20 @@ pub async fn build(workspace: &Path, service: &str, timeout: Duration) -> Result
     .await
 }
 
+pub async fn run(workspace: &Path, service: &str, timeout: Duration) -> Result<Done> {
+    let req = Request::Run {
+        service: service.to_string(),
+    };
+    lifecycle(
+        workspace,
+        req,
+        timeout,
+        "run",
+        &format!("'{service}' completed"),
+    )
+    .await
+}
+
 /// What a start got as far as. The supervisor reports success either way and
 /// does not say whether a probe was involved, so the client cannot claim the
 /// service is ready: a service with no `ready:` block never was checked. What
