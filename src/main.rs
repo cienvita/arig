@@ -14,7 +14,6 @@ mod supervisor;
 use clap::{Parser, Subcommand, ValueEnum};
 use client::Done;
 use std::path::PathBuf;
-use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(name = "arig", version, about = "Polyglot service orchestrator")]
@@ -128,11 +127,25 @@ enum Commands {
 }
 
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn main() {
     let cli = Cli::parse();
     let format = cli.format;
     let result = run(cli).await;
+    let code = report(format, result);
 
+    // Exit here rather than by returning. Returning shuts the runtime down,
+    // which waits for its blocking threads, and on Windows a service's output
+    // is read on one: a supervisor that had finished shutting down would stay
+    // alive for as long as anything a service left behind held its pipe open.
+    // Everything that needed to happen before exit has, by this point.
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    std::process::exit(code);
+}
+
+/// Print how the command went, and say what to exit with.
+fn report(format: Format, result: anyhow::Result<Option<Done>>) -> i32 {
     match format {
         Format::Text => match result {
             Ok(Some(Done::Message(message))) => println!("arig: {message}"),
@@ -141,7 +154,7 @@ async fn main() -> ExitCode {
             Err(err) => {
                 // What returning the error from main would print.
                 eprintln!("Error: {err:?}");
-                return ExitCode::FAILURE;
+                return 1;
             }
         },
         // The shape the supervisor answers in, so there is one to document.
@@ -158,15 +171,15 @@ async fn main() -> ExitCode {
                 Ok(body) => println!("{body}"),
                 Err(err) => {
                     eprintln!("Error: serialize response: {err}");
-                    return ExitCode::FAILURE;
+                    return 1;
                 }
             }
             if failed {
-                return ExitCode::FAILURE;
+                return 1;
             }
         }
     }
-    ExitCode::SUCCESS
+    0
 }
 
 /// Run the command. `None` is a command that has already printed whatever it
