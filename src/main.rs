@@ -6,6 +6,7 @@ mod ipc;
 mod logs;
 mod probe;
 mod protocol;
+mod refs;
 mod registry;
 mod runtime;
 mod sink;
@@ -136,6 +137,11 @@ enum Commands {
         #[arg(short, long)]
         follow: bool,
     },
+    /// Print the `env:` one service is given, references resolved
+    Env {
+        /// Service whose environment to print
+        service: String,
+    },
     /// Print the JSON schema for arig.yaml to stdout
     Schema,
     /// Internal: act as a workspace supervisor. Spawned by `arig up --detach`.
@@ -218,6 +224,7 @@ async fn run(cli: Cli) -> anyhow::Result<Option<Done>> {
             Commands::Init
                 | Commands::Schema
                 | Commands::Logs { .. }
+                | Commands::Env { .. }
                 | Commands::Up { .. }
                 | Commands::Supervise { .. }
         )
@@ -294,6 +301,19 @@ async fn run(cli: Cli) -> anyhow::Result<Option<Done>> {
         } => {
             let config = config::ArigConfig::load(&cli.file)?;
             logs::logs(&config, &service, tail, follow).map(|()| None)
+        }
+        Commands::Env { service } => {
+            let config = config::ArigConfig::load(&cli.file)?;
+            let Some(spec) = config.services.get(&service) else {
+                anyhow::bail!("no service '{service}' in this stack");
+            };
+            // Sorted, so the output is the same from one run to the next.
+            let mut vars: Vec<_> = spec.env.iter().collect();
+            vars.sort();
+            for (key, value) in vars {
+                println!("{key}={value}");
+            }
+            Ok(None)
         }
         Commands::Ps => {
             let cwd = std::env::current_dir()?;

@@ -201,6 +201,62 @@ fn run_runs_a_oneshot_again_against_a_running_stack() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+const REFERENCES: &str = "services:
+  db:
+    command: db
+    ready:
+      tcp: 127.0.0.1:5432
+  api:
+    command: api
+    depends_on: [db]
+    env:
+      LOG: debug
+      DATABASE_URL: postgres://${db.host}:${db.port}/app
+";
+
+#[test]
+fn env_prints_a_service_environment_with_references_resolved() {
+    let dir = workspace("env", REFERENCES);
+
+    let env = arig(&dir)
+        .args(["env", "api"])
+        .output()
+        .expect("run arig env");
+
+    assert!(env.status.success(), "env failed");
+    let lines: Vec<String> = String::from_utf8_lossy(&env.stdout)
+        .lines()
+        .map(|line| line.trim_end().to_string())
+        .collect();
+    assert_eq!(
+        lines,
+        ["DATABASE_URL=postgres://127.0.0.1:5432/app", "LOG=debug"]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_reference_that_cannot_resolve_fails_up_before_anything_starts() {
+    let dir = workspace(
+        "env-bad",
+        &REFERENCES.replace("${db.port}", "${cache.port}"),
+    );
+
+    let up = arig(&dir).arg("up").output().expect("run arig up");
+
+    assert!(!up.status.success(), "a bad reference must fail `up`");
+    let stderr = String::from_utf8_lossy(&up.stderr);
+    assert!(
+        stderr.contains("env DATABASE_URL") && stderr.contains("cache"),
+        "the error names the variable and the reference, got: {stderr}"
+    );
+    assert!(
+        !dir.join(".arig").exists(),
+        "nothing was started or written"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn sigterm_stops_the_services_before_the_supervisor_exits() {
