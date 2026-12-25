@@ -67,7 +67,7 @@ fn a_failure_is_reported_as_json_when_json_was_asked_for() {
 fn ps_lists_the_services_as_json() {
     // Something that stays up under either system shell.
     let idle = if cfg!(windows) {
-        "ping -n 300 127.0.0.1 > NUL"
+        "ping -n 60 127.0.0.1 > NUL"
     } else {
         "sleep 300"
     };
@@ -75,6 +75,8 @@ fn ps_lists_the_services_as_json() {
         "json-ps",
         &format!("services:\n  sleeper:\n    command: {idle}\n"),
     );
+    // Captured on purpose: `up -d` has to let go of its caller's pipes, or
+    // this read lasts as long as the supervisor does.
     let up = arig(&dir).args(["up", "-d"]).output().expect("run arig up");
     assert!(
         up.status.success(),
