@@ -1,8 +1,9 @@
 # Service lifecycle
 
-Status: implemented for `stop`, `start`, `restart` and `build`. `run` for
-oneshots, crash-restart policy, watch mode and `--cascade` are not built.
-Where the implementation departed from this document, the section says so.
+Status: implemented for `stop`, `start`, `restart`, `build`, `run` for
+oneshots and the crash-restart policy. Watch mode and `--cascade` are not
+built. Where the implementation departed from this document, the section
+says so.
 
 ## Problem
 
@@ -182,9 +183,9 @@ unknown op); these verbs ride on whatever fix that issue gets, degrading to
 "supervisor too old for this command, restart the stack with the new
 binary".
 
-Since #40 is still open, the client recognises the parse error a supervisor
-too old for a verb answers with and rewords it. Whatever #40 settles on
-replaces that.
+#40 settled on rejecting an unknown request and saying why: the supervisor
+answers with the parse error in full, and the client recognises it and
+rewords it as a supervisor too old for the verb.
 
 `ServiceSnapshot` grows desired state, a restart counter, and uptime, all
 defaulted so an old CLI and an old supervisor stay mutually parseable. Log
@@ -218,8 +219,9 @@ observation of transitions:
 
 * watch mode (file changes trigger build+restart): pure composition once
   the verbs exist
-* crash-restart policy (`restart: on-failure`, with OTP-style intensity
-  limits): same primitives, driven by the supervisor
+* crash-restart policy: built, as `restart: never | on-failure | always`
+  with a wait that doubles from 200ms to 30s. It departs from the note
+  here in having no intensity limit: a crash loop retries indefinitely.
 * partial up (`arig up api` starting a subset plus its dependency
   closure): same DAG walk and verbs
 * `arig mcp`: these verbs are the tool surface it would expose
@@ -230,12 +232,14 @@ observation of transitions:
 2. `stop`, `start`, `restart` over IPC, blocking until ready. Done.
 3. `build:` config key, `arig build`, `restart --build`, and `up` building
    before it starts anything. Done.
-4. `run` for oneshots.
-5. Crash policy, watch mode, partial up as separate efforts.
+4. `run` for oneshots. Done.
+5. Crash policy: done. Watch mode and partial up remain, as separate
+   efforts.
 
-An unexpected exit still takes the whole stack down, as it did before any
-of this. Telling a crash apart from a deliberate stop is what desired state
-is for, and the policy that would act on the difference is step 5.
+An unexpected exit still takes the whole stack down unless the service has
+a `restart:` policy that covers it. Telling a crash apart from a deliberate
+stop is what desired state is for: `arig stop` on a service waiting to be
+restarted calls the restart off.
 
 Step 1 builds on the microkernel architecture delivered under issue #29:
 the event bus and the `RunningService` stop seam are the primitives these
