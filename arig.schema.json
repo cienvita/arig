@@ -106,7 +106,7 @@
           }
         },
         "env": {
-          "description": "Extra environment variables to set for the process.",
+          "description": "Extra environment variables to set for the process. A value may refer\nto where another service is reached with `${name.host}` and\n`${name.port}`.",
           "type": "object",
           "additionalProperties": {
             "type": "string"

@@ -55,6 +55,24 @@ the URL answers with a status from 200 to 399; plain `http://` only. `timeout:`
         http: http://127.0.0.1:8080/healthz
         timeout: 30s
 
+An `env:` value can refer to where another service is reached, with
+`${name.host}` and `${name.port}`:
+
+    api:
+      command: cargo run
+      depends_on: [db]
+      env:
+        DATABASE_URL: postgres://${db.host}:${db.port}/app
+
+The address is what the named service already declares: the target of its
+`ready.tcp` or `ready.http`, or failing that the host side of its first
+`ports:` entry on `127.0.0.1`. It is the address as seen from the host arig
+runs on. A reference to a service that does not exist, or that declares no
+address, fails when the config is loaded. Braces that do not hold a
+`name.field`, `${HOME}` for one, are left alone, and `$${db.port}` writes a
+reference out literally. `arig env <service>` prints a service's `env:` with
+the references resolved.
+
 A long-running service that exits by itself once the stack is up takes the
 rest of the stack down, unless it has a `restart:` policy. `on-failure`
 starts it again after a non-zero exit, `always` after any exit; the default
@@ -186,7 +204,7 @@ Near-term:
 - [x] TCP health checks with readiness gating
 - [x] HTTP health checks
 - [ ] Template rendering for `.arig/templates` -> `.arig/generated`
-- [ ] Dynamic env injection from dependency metadata
+- [x] Env references to other services, `${name.host}` and `${name.port}`
 
 Command surface:
 - [x] Implement `arig down`
@@ -194,7 +212,7 @@ Command surface:
 - [x] Single-service `stop`, `start`, `restart`, `build`, see
       [docs/service-lifecycle.md](docs/service-lifecycle.md)
 - [x] Single-service `status`, `logs`
-- [ ] Single-service `env`
+- [x] Single-service `env`
 - [x] Crash-restart policy
 - [x] `arig run` for oneshots
 - [ ] Watch mode

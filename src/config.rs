@@ -77,7 +77,9 @@ pub struct ServiceConfig {
     pub service_type: ServiceType,
     /// Working directory for the command. Relative to the config file's directory.
     pub working_dir: Option<String>,
-    /// Extra environment variables to set for the process.
+    /// Extra environment variables to set for the process. A value may refer
+    /// to where another service is reached with `${name.host}` and
+    /// `${name.port}`.
     #[serde(default)]
     pub env: HashMap<String, String>,
     /// Other service names that must be ready before this one starts.
@@ -198,6 +200,7 @@ impl ArigConfig {
         let contents = std::fs::read_to_string(path)?;
         let mut config: ArigConfig = serde_yaml::from_str(&contents)?;
         config.rebase_working_dirs(path.parent().unwrap_or(Path::new("")));
+        crate::refs::resolve_env(&mut config)?;
         Ok(config)
     }
 
