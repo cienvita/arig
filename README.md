@@ -8,6 +8,15 @@ Early development. Only process supervision and dependency ordering work
 today. The eventual goal is one tool that runs services from source for
 local dev, and emits Kubernetes/Helm manifests for the same config.
 
+## Install
+
+Download the archive for your platform from the
+[releases page](https://github.com/cienvita/arig/releases) and put `arig` on
+your `PATH`. Builds are published for Linux (x86_64, aarch64; static), macOS
+(x86_64, aarch64) and Windows (x86_64). To build from source:
+
+    cargo install --git https://github.com/cienvita/arig
+
 ## Usage
 
     arig up
