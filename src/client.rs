@@ -7,7 +7,17 @@ use std::time::{Duration, Instant};
 const DOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWN_POLL: Duration = Duration::from_millis(200);
 
-pub async fn down(workspace: &Path) -> Result<()> {
+/// What a command has to show once it has worked. Printing is left to the
+/// caller, which knows what format was asked for.
+pub enum Done {
+    /// A line saying what happened, for a reader. Carries nothing a script
+    /// could not get from the exit status.
+    Message(String),
+    /// The rows of `ps`.
+    Services(Vec<ServiceSnapshot>),
+}
+
+pub async fn down(workspace: &Path) -> Result<Done> {
     let endpoint = ipc::Endpoint::for_workspace(workspace)?;
     let stream = ipc::connect(&endpoint)
         .await
@@ -27,12 +37,11 @@ pub async fn down(workspace: &Path) -> Result<()> {
         }
         tokio::time::sleep(DOWN_POLL).await;
     }
-    println!("arig: stopped");
-    Ok(())
+    Ok(Done::Message("stopped".to_string()))
 }
 
 /// Block until the supervisor reports every wave up and every probe passed.
-pub async fn wait(workspace: &Path, timeout: Duration) -> Result<()> {
+pub async fn wait(workspace: &Path, timeout: Duration) -> Result<Done> {
     let endpoint = ipc::Endpoint::for_workspace(workspace)?;
     let stream = ipc::connect(&endpoint)
         .await
@@ -59,11 +68,10 @@ pub async fn wait(workspace: &Path, timeout: Duration) -> Result<()> {
         }
         anyhow::bail!("wait: {reason}. check {} for details", log.display());
     }
-    println!("arig: ready");
-    Ok(())
+    Ok(Done::Message("ready".to_string()))
 }
 
-pub async fn stop(workspace: &Path, service: &str, timeout: Duration) -> Result<()> {
+pub async fn stop(workspace: &Path, service: &str, timeout: Duration) -> Result<Done> {
     let req = Request::Stop {
         service: service.to_string(),
     };
@@ -82,7 +90,7 @@ pub async fn start(
     service: &str,
     no_wait: bool,
     timeout: Duration,
-) -> Result<()> {
+) -> Result<Done> {
     let req = Request::Start {
         service: service.to_string(),
         no_wait,
@@ -96,7 +104,7 @@ pub async fn restart(
     build: bool,
     no_wait: bool,
     timeout: Duration,
-) -> Result<()> {
+) -> Result<Done> {
     let req = Request::Restart {
         service: service.to_string(),
         build,
@@ -112,7 +120,7 @@ pub async fn restart(
     .await
 }
 
-pub async fn build(workspace: &Path, service: &str, timeout: Duration) -> Result<()> {
+pub async fn build(workspace: &Path, service: &str, timeout: Duration) -> Result<Done> {
     let req = Request::Build {
         service: service.to_string(),
     };
@@ -143,7 +151,7 @@ async fn lifecycle(
     timeout: Duration,
     verb: &str,
     done: &str,
-) -> Result<()> {
+) -> Result<Done> {
     let endpoint = ipc::Endpoint::for_workspace(workspace)?;
     let stream = ipc::connect(&endpoint)
         .await
@@ -159,8 +167,7 @@ async fn lifecycle(
     if !resp.ok {
         anyhow::bail!("{verb}: {}", explain(resp.error, verb));
     }
-    println!("arig: {done}");
-    Ok(())
+    Ok(Done::Message(done.to_string()))
 }
 
 /// A supervisor too old for a command rejects it as a malformed request,
@@ -188,7 +195,7 @@ fn supervisor_log(workspace: &Path) -> std::path::PathBuf {
     workspace.join(".arig/var/supervisor.log")
 }
 
-pub async fn ps(workspace: &Path) -> Result<()> {
+pub async fn ps(workspace: &Path) -> Result<Done> {
     let endpoint = ipc::Endpoint::for_workspace(workspace)?;
     let stream = ipc::connect(&endpoint)
         .await
@@ -200,12 +207,10 @@ pub async fn ps(workspace: &Path) -> Result<()> {
     if !resp.ok {
         anyhow::bail!("ps: {}", resp.error.unwrap_or_else(|| "unknown".into()));
     }
-    let services = resp.services.unwrap_or_default();
-    print_ps(&services);
-    Ok(())
+    Ok(Done::Services(resp.services.unwrap_or_default()))
 }
 
-fn print_ps(services: &[ServiceSnapshot]) {
+pub fn print_ps(services: &[ServiceSnapshot]) {
     for line in render_ps(services) {
         println!("{line}");
     }

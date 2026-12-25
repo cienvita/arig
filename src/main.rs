@@ -11,8 +11,10 @@ mod sink;
 mod state;
 mod supervisor;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use client::Done;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(name = "arig", version, about = "Polyglot service orchestrator")]
@@ -25,8 +27,19 @@ struct Cli {
     #[arg(short, long, default_value = "arig.yaml")]
     file: PathBuf,
 
+    /// How to report the result. `json` prints one object on stdout, for
+    /// the commands that talk to a running supervisor.
+    #[arg(long, global = true, value_enum, default_value_t = Format::Text)]
+    format: Format,
+
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Format {
+    Text,
+    Json,
 }
 
 #[derive(Subcommand)]
@@ -115,8 +128,58 @@ enum Commands {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> ExitCode {
     let cli = Cli::parse();
+    let format = cli.format;
+    let result = run(cli).await;
+
+    match format {
+        Format::Text => match result {
+            Ok(Some(Done::Message(message))) => println!("arig: {message}"),
+            Ok(Some(Done::Services(services))) => client::print_ps(&services),
+            Ok(None) => {}
+            Err(err) => {
+                // What returning the error from main would print.
+                eprintln!("Error: {err:?}");
+                return ExitCode::FAILURE;
+            }
+        },
+        // The shape the supervisor answers in, so there is one to document.
+        // A failure is reported here too rather than on stderr: a caller
+        // asking for json reads one stream.
+        Format::Json => {
+            let failed = result.is_err();
+            let response = match result {
+                Ok(Some(Done::Services(services))) => protocol::Response::ps(services),
+                Ok(_) => protocol::Response::ok(),
+                Err(err) => protocol::Response::err(format!("{err:#}")),
+            };
+            match serde_json::to_string(&response) {
+                Ok(body) => println!("{body}"),
+                Err(err) => {
+                    eprintln!("Error: serialize response: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            if failed {
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// Run the command. `None` is a command that has already printed whatever it
+/// had to say.
+async fn run(cli: Cli) -> anyhow::Result<Option<Done>> {
+    if cli.format == Format::Json
+        && matches!(
+            cli.command,
+            Commands::Init | Commands::Schema | Commands::Up { .. } | Commands::Supervise { .. }
+        )
+    {
+        anyhow::bail!("--format json applies to the commands that talk to a running supervisor");
+    }
 
     if let Some(dir) = &cli.directory {
         std::env::set_current_dir(dir)
@@ -127,9 +190,9 @@ async fn main() -> anyhow::Result<()> {
         Commands::Schema => {
             let schema = schemars::schema_for!(config::ArigConfig);
             println!("{}", serde_json::to_string_pretty(&schema)?);
-            Ok(())
+            Ok(None)
         }
-        Commands::Init => init(),
+        Commands::Init => init().map(|()| None),
         Commands::Supervise {
             workspace,
             no_build,
@@ -143,7 +206,9 @@ async fn main() -> anyhow::Result<()> {
                 no_build,
                 build_timeout,
             };
-            supervisor::up(config, Some(cli.file), opts).await
+            supervisor::up(config, Some(cli.file), opts)
+                .await
+                .map(|()| None)
         }
         Commands::Up {
             detach,
@@ -157,26 +222,30 @@ async fn main() -> anyhow::Result<()> {
                 build_timeout,
             };
             if detach {
-                supervisor::detach_and_exit(&cli.file, &opts).await
+                supervisor::detach_and_exit(&cli.file, &opts)
+                    .await
+                    .map(|()| None)
             } else {
-                supervisor::up(config, Some(cli.file), opts).await
+                supervisor::up(config, Some(cli.file), opts)
+                    .await
+                    .map(|()| None)
             }
         }
         Commands::Down => {
             let cwd = std::env::current_dir()?;
-            client::down(&cwd).await
+            client::down(&cwd).await.map(Some)
         }
         Commands::Ps => {
             let cwd = std::env::current_dir()?;
-            client::ps(&cwd).await
+            client::ps(&cwd).await.map(Some)
         }
         Commands::Wait { timeout } => {
             let cwd = std::env::current_dir()?;
-            client::wait(&cwd, timeout).await
+            client::wait(&cwd, timeout).await.map(Some)
         }
         Commands::Stop { service, timeout } => {
             let cwd = std::env::current_dir()?;
-            client::stop(&cwd, &service, timeout).await
+            client::stop(&cwd, &service, timeout).await.map(Some)
         }
         Commands::Start {
             service,
@@ -184,7 +253,9 @@ async fn main() -> anyhow::Result<()> {
             timeout,
         } => {
             let cwd = std::env::current_dir()?;
-            client::start(&cwd, &service, no_wait, timeout).await
+            client::start(&cwd, &service, no_wait, timeout)
+                .await
+                .map(Some)
         }
         Commands::Restart {
             service,
@@ -193,11 +264,13 @@ async fn main() -> anyhow::Result<()> {
             timeout,
         } => {
             let cwd = std::env::current_dir()?;
-            client::restart(&cwd, &service, build, no_wait, timeout).await
+            client::restart(&cwd, &service, build, no_wait, timeout)
+                .await
+                .map(Some)
         }
         Commands::Build { service, timeout } => {
             let cwd = std::env::current_dir()?;
-            client::build(&cwd, &service, timeout).await
+            client::build(&cwd, &service, timeout).await.map(Some)
         }
     }
 }
