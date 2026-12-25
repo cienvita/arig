@@ -42,7 +42,7 @@ pub fn spawn_detached(cmd: &mut std::process::Command) -> anyhow::Result<std::pr
 
 #[cfg(windows)]
 pub mod win {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -50,46 +50,37 @@ pub mod win {
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-    /// RAII guard that holds the job object handle. Children assigned to this
-    /// job are killed when the handle is closed (including on parent crash).
-    pub struct JobGuard {
-        handle: HANDLE,
-    }
-
-    impl JobGuard {
-        pub fn new() -> anyhow::Result<Self> {
-            unsafe {
-                let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-                if handle.is_null() {
-                    anyhow::bail!("CreateJobObjectW failed");
-                }
-
-                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                let ok = SetInformationJobObject(
-                    handle,
-                    JobObjectExtendedLimitInformation,
-                    &info as *const _ as *const _,
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                );
-                if ok == 0 {
-                    CloseHandle(handle);
-                    anyhow::bail!("SetInformationJobObject failed");
-                }
-
-                // Assign ourselves so children inherit the job
-                AssignProcessToJobObject(handle, GetCurrentProcess());
-
-                Ok(Self { handle })
+    /// Put this process in a job that kills everything in it once its last
+    /// handle closes, so children do not outlive a supervisor that crashed.
+    ///
+    /// The handle is never closed here. The supervisor is in the job too, so
+    /// closing it kills the supervisor along with its children, before an
+    /// error can be reported or the exit code set. Left open, the system
+    /// closes it when the process ends, however it ends, and by then the exit
+    /// code is already decided.
+    pub fn kill_children_on_exit() -> anyhow::Result<()> {
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                anyhow::bail!("CreateJobObjectW failed");
             }
-        }
-    }
 
-    impl Drop for JobGuard {
-        fn drop(&mut self) {
-            unsafe {
-                CloseHandle(self.handle);
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(handle);
+                anyhow::bail!("SetInformationJobObject failed");
             }
+
+            // Assign ourselves so children inherit the job
+            AssignProcessToJobObject(handle, GetCurrentProcess());
         }
+        Ok(())
     }
 }

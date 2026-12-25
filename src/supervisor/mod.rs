@@ -214,7 +214,7 @@ pub async fn up(
     opts: UpOptions,
 ) -> anyhow::Result<()> {
     #[cfg(windows)]
-    let _job = platform::win::JobGuard::new()?;
+    platform::win::kill_children_on_exit()?;
 
     let bus = Bus::new(crate::event::CAPACITY);
 
