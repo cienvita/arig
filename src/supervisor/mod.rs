@@ -1449,8 +1449,10 @@ async fn handle_client(
     let req = match protocol::read_request(rd).await {
         Ok(r) => r,
         Err(e) => {
+            // The whole chain, so the client is told what was wrong with the
+            // request and not only that something was.
             let _ =
-                protocol::write_response(&mut wr, &protocol::Response::err(e.to_string())).await;
+                protocol::write_response(&mut wr, &protocol::Response::err(format!("{e:#}"))).await;
             return;
         }
     };

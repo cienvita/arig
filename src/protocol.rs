@@ -201,6 +201,19 @@ mod tests {
         assert!(!no_wait);
     }
 
+    /// What a supervisor answers a request from a newer client with. The
+    /// outer context alone does not say which request it did not know.
+    #[tokio::test]
+    async fn an_unknown_request_is_named_in_the_error() {
+        let err = read_request(&br#"{"op":"levitate"}"#[..])
+            .await
+            .expect_err("an unknown op must not parse");
+
+        let reason = format!("{err:#}");
+        assert!(reason.starts_with("parse request"), "got: {reason}");
+        assert!(reason.contains("levitate"), "got: {reason}");
+    }
+
     #[test]
     fn wait_built_goes_over_the_wire_as_one_word() {
         let json = serde_json::to_string(&Request::WaitBuilt).expect("serialize");
