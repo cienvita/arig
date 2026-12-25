@@ -65,7 +65,16 @@ fn a_failure_is_reported_as_json_when_json_was_asked_for() {
 
 #[test]
 fn ps_lists_the_services_as_json() {
-    let dir = workspace("json-ps", "services:\n  sleeper:\n    command: sleep 300\n");
+    // Something that stays up under either system shell.
+    let idle = if cfg!(windows) {
+        "ping -n 300 127.0.0.1 > NUL"
+    } else {
+        "sleep 300"
+    };
+    let dir = workspace(
+        "json-ps",
+        &format!("services:\n  sleeper:\n    command: {idle}\n"),
+    );
     let up = arig(&dir).args(["up", "-d"]).output().expect("run arig up");
     assert!(
         up.status.success(),
