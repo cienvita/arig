@@ -494,6 +494,33 @@ mod tests {
         );
     }
 
+    /// The shell is what the runtime spawned, and the program it launched is
+    /// what has to go. That program holds the service's stderr for as long as
+    /// it lives, so the pipe ending is the evidence that it did not.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn killing_a_service_takes_what_its_shell_launched() {
+        use tokio::io::AsyncReadExt;
+
+        let mut spawned = ProcessRuntime::new(Bus::new(1))
+            .spawn(
+                "api",
+                &svc("ping -n 60 127.0.0.1 > NUL", ServiceType::Service),
+            )
+            .await
+            .expect("spawn");
+        // Long enough for the shell to have launched it.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        spawned.handle.kill().await;
+
+        let mut stderr = spawned.stderr.take().expect("stderr is piped");
+        let mut rest = Vec::new();
+        let ended =
+            tokio::time::timeout(Duration::from_secs(10), stderr.read_to_end(&mut rest)).await;
+        assert!(ended.is_ok(), "what the shell launched outlived the kill");
+    }
+
     #[tokio::test]
     async fn oneshot_stdin_is_closed() {
         let mut child =
