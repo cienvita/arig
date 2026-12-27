@@ -4,11 +4,9 @@ Run an [arig](https://github.com/cienvita/arig) stack for the length of a Rust
 test: the databases, services and one-off jobs in an `arig.yaml`, started
 before the test and stopped after it.
 
-It is not on crates.io yet. Take it from the repository:
-
 ```toml
 [dev-dependencies]
-arig-test = { git = "https://github.com/cienvita/arig", tag = "arig-test-v0.1.0" }
+arig-test = "0.1"
 ```
 
 `up` builds and starts the stack, and returns once it is ready. The stack is

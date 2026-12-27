@@ -26,8 +26,8 @@ pub fn spawn_detached(cmd: &mut std::process::Command) -> anyhow::Result<std::pr
     match cmd.spawn() {
         Ok(c) => Ok(c),
         Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
-            // The outer job (a shell wrapper, a terminal multiplexer, or this
-            // session's harness) does not allow CREATE_BREAKAWAY_FROM_JOB.
+            // The outer job (a shell wrapper, or a terminal multiplexer) does
+            // not allow CREATE_BREAKAWAY_FROM_JOB.
             // Retry without it: the supervisor will be assigned to that job
             // and may die when it closes if KILL_ON_JOB_CLOSE is set.
             eprintln!(

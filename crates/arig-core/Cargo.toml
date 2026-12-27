@@ -1,12 +1,13 @@
 [package]
 name = "arig-core"
 description = "The supervisor, config and client behind arig"
-# Not released by itself: it goes out with the other two.
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
+keywords = ["orchestrator", "supervisor", "services"]
+categories = ["development-tools"]
 
 [dependencies]
 anyhow.workspace = true

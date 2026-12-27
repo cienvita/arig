@@ -4,9 +4,9 @@ A polyglot service orchestrator. Reads a YAML file describing a set of
 services with their commands and dependencies, then builds and runs them
 locally with the right startup ordering.
 
-Early development. Only process supervision and dependency ordering work
-today. The eventual goal is one tool that runs services from source for
-local dev, and emits Kubernetes/Helm manifests for the same config.
+Early development: the config format and the commands may still change. The
+eventual goal is one tool that runs services from source for local dev, and
+emits Kubernetes/Helm manifests for the same config.
 
 ## Install
 
@@ -29,7 +29,10 @@ To replace the binary with the latest release:
 
 To build from source:
 
-    cargo install --git https://github.com/cienvita/arig
+    cargo install arig
+
+`arig update` replaces the binary with a prebuilt one, however it was
+installed. To stay with cargo, run `cargo install arig` again instead.
 
 ## Usage
 
@@ -227,11 +230,13 @@ port for both. `env` becomes the container's environment. `command` overrides
 the image's command and is split on whitespace, since a container takes an
 argv rather than a shell line. Containers are removed when the service stops,
 and one left behind by an earlier run is replaced rather than treated as a
-conflict.
+conflict. The name does not include the workspace, so two stacks that each
+have a `db` container cannot be up at once: the second replaces the first's. Ports are published on all the
+host's interfaces, as `docker run -p` does.
 
 ## In Rust tests
 
-[`arig-test`](crates/arig-test/README.md) runs a stack for the length of a
+[`arig-test`](https://github.com/cienvita/arig/tree/main/crates/arig-test) runs a stack for the length of a
 test, without needing the `arig` command:
 
     let stack = arig_test::Stack::from_file("arig.yaml").up().unwrap();
@@ -264,7 +269,7 @@ Command surface:
 - [x] Implement `arig down`
 - [x] `--format json` structured output
 - [x] Single-service `stop`, `start`, `restart`, `build`, see
-      [docs/service-lifecycle.md](docs/service-lifecycle.md)
+      [docs/service-lifecycle.md](https://github.com/cienvita/arig/blob/main/docs/service-lifecycle.md)
 - [x] Single-service `status`, `logs`
 - [x] Single-service `env`
 - [x] Crash-restart policy
@@ -292,7 +297,7 @@ A cargo workspace of three crates, under `crates/`:
   the other two need and is not stable.
 - `arig-test`: the helper for tests above
 
-`arig` and `arig-test` have versions of their own. `arig` is released by
+Each has a version of its own, and is on crates.io. `arig` is released by
 pushing a `v*` tag; `arig-test` by pushing an `arig-test-v*` tag, without a
 GitHub release: `arig update` and the installers take the latest release of
 this repository to be the command.

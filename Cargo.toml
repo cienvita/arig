@@ -4,12 +4,12 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/cienvita/arig"
-publish = false
 
 [workspace.dependencies]
-arig-core = { path = "crates/arig-core" }
+arig-core = { path = "crates/arig-core", version = "0.1.0" }
 anyhow = "1"
 humantime = "2"
 libc = "0.2"
