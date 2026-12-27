@@ -231,6 +231,12 @@ pub struct UpOptions {
     pub build_timeout: Duration,
 }
 
+/// Asks `up --detach` to hold until the stack is ready.
+pub struct WaitReady {
+    /// When to give up. `None` leaves it to the limits in the config.
+    pub timeout: Option<Duration>,
+}
+
 pub async fn up(
     config: ArigConfig,
     config_path: Option<std::path::PathBuf>,
@@ -274,12 +280,14 @@ pub async fn up(
     let _ipc_cleanup = IpcCleanup(endpoint.clone());
     let acceptor = ipc::Acceptor::new(listener, endpoint.address.clone());
     let (msg_tx, msg_rx) = mpsc::unbounded_channel();
+    let (answering_tx, mut answering) = mpsc::channel::<()>(1);
     let _ipc_task = tokio::spawn(ipc_accept_loop(
         acceptor,
         state.clone(),
         shutdown_tx.clone(),
         bus.clone(),
         msg_tx.clone(),
+        answering_tx.downgrade(),
     ));
     event!(bus, "arig: ipc bound at {}", endpoint.address);
 
@@ -305,6 +313,13 @@ pub async fn up(
         Ok(()) => Startup::Failed("supervisor stopped before startup finished".to_string()),
         Err(err) => Startup::Failed(err.to_string()),
     });
+
+    // The answer is written by the client's own task, which exiting would cut
+    // off. Each holds a sender, so this ends when the last has written its
+    // answer. The loop goes on accepting meanwhile: `arig down` takes the
+    // socket closing to mean this process is done with it.
+    drop(answering_tx);
+    let _ = tokio::time::timeout(IO_DRAIN_TIMEOUT, answering.recv()).await;
 
     // The sinks run in a task of their own, so give them a moment to write the
     // lines emitted just before we return.
@@ -1563,8 +1578,14 @@ enum Action {
 }
 
 /// Spawn the current binary as a detached `__supervise` process, wait until it
-/// binds its IPC endpoint, then return. The caller process exits normally.
-pub async fn detach_and_exit(config_file: &Path, opts: &UpOptions) -> anyhow::Result<()> {
+/// has built, or with `wait` until it is ready, then return. The caller process
+/// exits normally.
+pub async fn detach_and_exit(
+    config_file: &Path,
+    opts: &UpOptions,
+    wait: Option<WaitReady>,
+) -> anyhow::Result<()> {
+    let waiting = wait.is_some();
     // Pass cwd as-is to the child; Endpoint::for_workspace canonicalizes
     // internally for the hash. Canonicalizing here would yield `\\?\` paths on
     // Windows, which CMD.EXE refuses as a working directory for service
@@ -1624,41 +1645,52 @@ pub async fn detach_and_exit(config_file: &Path, opts: &UpOptions) -> anyhow::Re
     // binds — bad config, endpoint in use — never answers, and waiting the
     // full ten seconds to report that it never bound describes neither what
     // happened nor where to look.
-    let bound = watch_child(
-        &mut child,
-        ipc::wait_ready(&endpoint, Duration::from_secs(10)),
-    )
-    .await;
-    if let Err(e) = bound {
-        anyhow::bail!("{e}. check {} for details", log_path.display());
-    }
-    eprintln!("arig: supervisor ready at {}", endpoint.address);
+    let started = async {
+        let bound = ipc::wait_ready(&endpoint, Duration::from_secs(10));
+        if watch_child(&mut child, bound).await?.is_none() {
+            return Ok(Progress::Finished);
+        }
+        eprintln!("arig: supervisor ready at {}", endpoint.address);
 
-    // Hold for the build stage before returning: this terminal is the only
-    // one that asked for the stack, so a broken build is its to hear, and
-    // `arig wait` should be about readiness rather than the only place a
-    // build failure surfaces. The supervisor's own `--build-timeout` bounds
-    // the stage, so the ceiling here is that plus slack for the answer to
-    // arrive; the child watch catches a supervisor that stops answering
-    // altogether, closed connection included, and names the exit instead.
-    let built = async {
-        let stream = ipc::connect(&endpoint).await.context("connect")?;
-        let exchange = protocol::exchange(stream, &protocol::Request::WaitBuilt);
+        // Hold for the build stage before returning: this terminal is the only
+        // one that asked for the stack, so a broken build is its to hear, and
+        // `arig wait` should be about readiness rather than the only place a
+        // build failure surfaces. The supervisor's own `--build-timeout` bounds
+        // the stage, so the ceiling here is that plus slack for the answer to
+        // arrive; the child watch catches a supervisor that stops answering
+        // altogether, closed connection included, and names the exit instead.
         let ceiling = opts.build_timeout + Duration::from_secs(10);
-        let resp = tokio::time::timeout(ceiling, exchange)
+        let built = ask(&mut child, &endpoint, protocol::Request::WaitBuilt);
+        let progress = tokio::time::timeout(ceiling, built)
             .await
             .map_err(|_| anyhow::anyhow!("no answer on the build stage within {ceiling:?}"))??;
-        match resp.ok {
-            true => Ok(()),
-            false => Err(anyhow::anyhow!(
-                "{}",
-                resp.error.unwrap_or_else(|| "unknown".into())
-            )),
+
+        let (Progress::Settled, Some(wait)) = (&progress, wait) else {
+            return Ok(progress);
+        };
+        // Probes, and oneshots with a `timeout:`, are bounded by the
+        // supervisor, which answers when one runs out. A limit made up here
+        // could only cut short something the config allows.
+        let ready = ask(&mut child, &endpoint, protocol::Request::Wait);
+        match wait.timeout {
+            None => ready.await,
+            Some(limit) => tokio::time::timeout(limit, ready).await.map_err(|_| {
+                anyhow::anyhow!(
+                    "services were not ready within {}; the stack is still up",
+                    humantime::format_duration(limit)
+                )
+            })?,
         }
     };
-    match watch_child(&mut child, built).await {
-        Ok(()) => {
+    let progress: anyhow::Result<Progress> = started.await;
+    match progress {
+        Ok(progress) => {
             eprintln!("arig: log at {}", log_path.display());
+            match progress {
+                Progress::Finished => eprintln!("arig: all tasks completed"),
+                Progress::Settled if waiting => eprintln!("arig: ready"),
+                Progress::Settled => {}
+            }
             Ok(())
         }
         Err(e) => {
@@ -1667,24 +1699,81 @@ pub async fn detach_and_exit(config_file: &Path, opts: &UpOptions) -> anyhow::Re
     }
 }
 
+/// How far a detached stack has got.
+enum Progress {
+    /// The stage asked about is over and the supervisor is still there.
+    Settled,
+    /// The supervisor exited successfully, which it does by itself once a
+    /// stack of nothing but oneshots has run.
+    Finished,
+}
+
+/// Ask a supervisor we spawned to say when a stage is over.
+async fn ask(
+    child: &mut std::process::Child,
+    endpoint: &ipc::Endpoint,
+    req: protocol::Request,
+) -> anyhow::Result<Progress> {
+    let exchange = async {
+        let stream = ipc::connect(endpoint).await.context("connect")?;
+        protocol::exchange(stream, &req).await
+    };
+    match watch_child(child, exchange).await? {
+        None => Ok(Progress::Finished),
+        Some(resp) if resp.ok => Ok(Progress::Settled),
+        Some(resp) => Err(anyhow::anyhow!(
+            "{}",
+            resp.error.unwrap_or_else(|| "unknown".into())
+        )),
+    }
+}
+
+/// How often to check on a supervisor we are waiting for an answer from.
+const CHILD_POLL: Duration = Duration::from_millis(50);
+
 /// Run `fut` to completion unless the supervisor exits first, in which case
 /// its exit status is the answer: a child that died will never answer, and
-/// "no answer" says neither what happened nor where to look.
+/// "no answer" says neither what happened nor where to look. `None` is an
+/// exit that was a success.
 async fn watch_child<T>(
     child: &mut std::process::Child,
     fut: impl Future<Output = anyhow::Result<T>>,
-) -> anyhow::Result<T> {
+) -> anyhow::Result<Option<T>> {
     tokio::pin!(fut);
-    loop {
+    let status = loop {
         tokio::select! {
-            result = &mut fut => return result,
-            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+            result = &mut fut => match result {
+                Ok(answer) => return Ok(Some(answer)),
+                // A connection refused or closed is what an exit looks like
+                // from here, a moment before the exit itself can be seen.
+                Err(err) => {
+                    let deadline = Instant::now() + Duration::from_secs(1);
+                    break loop {
+                        if let Ok(Some(status)) = child.try_wait() {
+                            break status;
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(err);
+                        }
+                        tokio::time::sleep(CHILD_POLL).await;
+                    };
+                }
+            },
+            _ = tokio::time::sleep(CHILD_POLL) => {
                 if let Ok(Some(status)) = child.try_wait() {
-                    anyhow::bail!("supervisor exited ({status}) before it was ready");
+                    // An answer sent just before the exit still counts.
+                    if let Ok(Ok(answer)) = tokio::time::timeout(CHILD_POLL, &mut fut).await {
+                        return Ok(Some(answer));
+                    }
+                    break status;
                 }
             }
         }
+    };
+    if status.success() {
+        return Ok(None);
     }
+    anyhow::bail!("supervisor exited ({status}) before it was ready");
 }
 
 async fn ipc_accept_loop(
@@ -1693,6 +1782,7 @@ async fn ipc_accept_loop(
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     bus: Bus,
     msg_tx: mpsc::UnboundedSender<KernelMsg>,
+    answering: mpsc::WeakSender<()>,
 ) {
     loop {
         let stream = match acceptor.accept().await {
@@ -1703,8 +1793,10 @@ async fn ipc_accept_loop(
         let sd = shutdown_tx.clone();
         let bus = bus.clone();
         let msg_tx = msg_tx.clone();
+        let answering = answering.upgrade();
         tokio::spawn(async move {
             handle_client(stream, st, sd, bus, msg_tx).await;
+            drop(answering);
         });
     }
 }

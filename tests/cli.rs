@@ -300,3 +300,138 @@ fn sigterm_stops_the_services_before_the_supervisor_exits() {
     assert!(!alive(service), "the service outlived the supervisor");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Something that stays up under either system shell.
+const IDLE: &str = if cfg!(windows) {
+    "ping -n 60 127.0.0.1 > NUL"
+} else {
+    "sleep 300"
+};
+
+/// The supervisor of such a stack exits as soon as it is done, which may be
+/// before the client has asked it anything.
+#[test]
+fn a_detached_stack_of_oneshots_is_a_success_once_it_has_run() {
+    for (tag, args) in [
+        ("oneshots-up", &["up", "-d"][..]),
+        ("oneshots-wait", &["up", "-d", "--wait"][..]),
+    ] {
+        let dir = workspace(
+            tag,
+            "services:\n  hello:\n    command: echo hello\n    type: oneshot\n",
+        );
+        let up = arig(&dir).args(args).output().expect("run arig up");
+        assert!(
+            up.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&up.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn up_wait_returns_once_the_stack_is_ready() {
+    // The last oneshot is what stands between built and ready.
+    let slow = if cfg!(windows) {
+        "ping -n 3 127.0.0.1 > NUL && echo done > done"
+    } else {
+        "sleep 1 && echo done > done"
+    };
+    let dir = workspace(
+        "up-wait",
+        &format!(
+            "services:\n  idle:\n    command: {IDLE}\n  slow:\n    command: {slow}\n    type: oneshot\n    depends_on: [idle]\n"
+        ),
+    );
+
+    let up = arig(&dir)
+        .args(["up", "-d", "--wait"])
+        .output()
+        .expect("run arig up");
+    let finished = dir.join("done").exists();
+    let down = arig(&dir).arg("down").output().expect("run arig down");
+
+    assert!(
+        up.status.success(),
+        "up failed: {}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+    assert!(finished, "it returned before the stack was ready");
+    assert!(down.status.success(), "down failed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn up_wait_reports_why_the_stack_did_not_come_up() {
+    let dir = workspace(
+        "up-wait-fails",
+        &format!(
+            "services:\n  idle:\n    command: {IDLE}\n    ready:\n      command: exit 3\n      timeout: 1s\n"
+        ),
+    );
+
+    let up = arig(&dir)
+        .args(["up", "-d", "--wait"])
+        .output()
+        .expect("run arig up");
+
+    assert!(!up.status.success(), "a probe that gives up must fail it");
+    let stderr = String::from_utf8_lossy(&up.stderr);
+    assert!(
+        stderr.contains("'idle' command probe") && stderr.contains("within 1s"),
+        "the reason must be the probe's, got: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn up_wait_timeout_leaves_the_stack_up() {
+    let dir = workspace(
+        "up-wait-timeout",
+        &format!("services:\n  idle:\n    command: {IDLE}\n    ready:\n      command: exit 3\n"),
+    );
+
+    let up = arig(&dir)
+        .args(["up", "-d", "--wait", "--wait-timeout", "500ms"])
+        .output()
+        .expect("run arig up");
+    let down = arig(&dir).arg("down").output().expect("run arig down");
+
+    assert!(!up.status.success(), "the limit must fail it");
+    let stderr = String::from_utf8_lossy(&up.stderr);
+    assert!(stderr.contains("not ready within 500ms"), "got: {stderr}");
+    assert!(down.status.success(), "there must be a stack to stop");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The hook does nothing, so the service is only stopped once it has run out.
+#[test]
+fn down_gives_up_after_its_timeout_and_the_stack_goes_on_stopping() {
+    let dir = workspace(
+        "down-timeout",
+        &format!(
+            "services:\n  idle:\n    command: {IDLE}\n    shutdown:\n      command: echo\n      timeout: 2s\n"
+        ),
+    );
+    let up = arig(&dir)
+        .args(["up", "-d", "--wait"])
+        .output()
+        .expect("run arig up");
+    assert!(up.status.success(), "up failed");
+
+    let hasty = arig(&dir)
+        .args(["down", "--timeout", "300ms"])
+        .output()
+        .expect("run arig down");
+    let patient = arig(&dir).arg("down").output().expect("run arig down");
+
+    assert!(!hasty.status.success(), "it cannot have stopped by then");
+    let stderr = String::from_utf8_lossy(&hasty.stderr);
+    assert!(
+        stderr.contains("did not stop within 300ms"),
+        "got: {stderr}"
+    );
+    assert!(patient.status.success(), "the default outlasts the hook");
+    let _ = std::fs::remove_dir_all(&dir);
+}

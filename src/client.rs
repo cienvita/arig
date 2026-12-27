@@ -4,7 +4,6 @@ use anyhow::{Context, Result};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const DOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWN_POLL: Duration = Duration::from_millis(200);
 
 /// What a command has to show once it has worked. Printing is left to the
@@ -23,7 +22,8 @@ pub enum Done {
     },
 }
 
-pub async fn down(workspace: &Path) -> Result<Done> {
+pub async fn down(workspace: &Path, timeout: Duration) -> Result<Done> {
+    let deadline = Instant::now() + timeout;
     let endpoint = ipc::Endpoint::for_workspace(workspace)?;
     let stream = ipc::connect(&endpoint)
         .await
@@ -36,10 +36,12 @@ pub async fn down(workspace: &Path) -> Result<Done> {
         anyhow::bail!("down: {}", resp.error.unwrap_or_else(|| "unknown".into()));
     }
 
-    let deadline = Instant::now() + DOWN_TIMEOUT;
     while ipc::probe(&endpoint).await {
         if Instant::now() >= deadline {
-            anyhow::bail!("supervisor did not exit within {DOWN_TIMEOUT:?}");
+            anyhow::bail!(
+                "the stack did not stop within {}; it is still stopping",
+                humantime::format_duration(timeout)
+            );
         }
         tokio::time::sleep(DOWN_POLL).await;
     }
