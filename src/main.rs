@@ -196,7 +196,13 @@ fn report(format: Format, result: anyhow::Result<Option<Done>>) -> i32 {
     match format {
         Format::Text => match result {
             Ok(Some(Done::Message(message))) => println!("arig: {message}"),
-            Ok(Some(Done::Services(services))) => client::print_ps(&services, &services),
+            Ok(Some(Done::Services { rows, config })) => {
+                // On stderr, so that stdout is the table and nothing else.
+                if let Some(config) = config {
+                    eprintln!("arig: started from {config}");
+                }
+                client::print_ps(&rows, &rows)
+            }
             Ok(Some(Done::Service { row, all })) => client::print_ps(&[row], &all),
             Ok(None) => {}
             Err(err) => {
@@ -211,8 +217,8 @@ fn report(format: Format, result: anyhow::Result<Option<Done>>) -> i32 {
         Format::Json => {
             let failed = result.is_err();
             let response = match result {
-                Ok(Some(Done::Services(services))) => protocol::Response::ps(services),
-                Ok(Some(Done::Service { row, .. })) => protocol::Response::ps(vec![row]),
+                Ok(Some(Done::Services { rows, config })) => protocol::Response::ps(rows, config),
+                Ok(Some(Done::Service { row, .. })) => protocol::Response::ps(vec![row], None),
                 Ok(_) => protocol::Response::ok(),
                 Err(err) => protocol::Response::err(format!("{err:#}")),
             };

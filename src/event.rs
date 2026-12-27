@@ -98,9 +98,11 @@ pub enum Event {
     BuildFinished {
         name: String,
     },
-    OneshotCompleted {
+    /// A oneshot has run, at startup or because it was asked to again.
+    OneshotFinished {
         name: String,
-        success: bool,
+        /// How it failed, worded for a status column. `None` is a success.
+        failure: Option<String>,
     },
     ServiceExited {
         name: String,

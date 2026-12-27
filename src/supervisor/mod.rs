@@ -280,6 +280,11 @@ pub async fn up(
     let _ipc_cleanup = IpcCleanup(endpoint.clone());
     let acceptor = ipc::Acceptor::new(listener, endpoint.address.clone());
     let (msg_tx, msg_rx) = mpsc::unbounded_channel();
+    // Absolute, since whoever asks may not be where `up` was run.
+    let started_from = config_path
+        .as_deref()
+        .map(|path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
+        .map(|path| path.display().to_string());
     let (answering_tx, mut answering) = mpsc::channel::<()>(1);
     let _ipc_task = tokio::spawn(ipc_accept_loop(
         acceptor,
@@ -288,6 +293,7 @@ pub async fn up(
         bus.clone(),
         msg_tx.clone(),
         answering_tx.downgrade(),
+        started_from,
     ));
     event!(bus, "arig: ipc bound at {}", endpoint.address);
 
@@ -515,7 +521,7 @@ impl Kernel {
                 event!(bus, "arig: building '{name}'");
                 let what = format!("build for '{name}'");
                 let result =
-                    run_to_exit(&bus, runner.as_ref(), &name, &plan, shutdown, &what).await;
+                    run_to_exit(&bus, runner.as_ref(), &name, &plan, shutdown, &what, None).await;
                 bus.emit(Event::BuildFinished { name });
                 result
             }
@@ -661,9 +667,9 @@ impl Kernel {
                 match outcome {
                     Ok(status) if status.success() => {
                         event!(self.bus, "arig: oneshot '{}' completed", managed.name);
-                        self.bus.emit(Event::OneshotCompleted {
+                        self.bus.emit(Event::OneshotFinished {
                             name: managed.name.clone(),
-                            success: true,
+                            failure: None,
                         });
                     }
                     Ok(status) => {
@@ -672,9 +678,9 @@ impl Kernel {
                             "arig: oneshot '{}' failed ({status})",
                             managed.name
                         );
-                        self.bus.emit(Event::OneshotCompleted {
+                        self.bus.emit(Event::OneshotFinished {
                             name: managed.name.clone(),
-                            success: false,
+                            failure: Some(status.to_string()),
                         });
                         self.fail_startup(format!("oneshot '{}' failed", managed.name));
                         drain_io(&mut managed.io_tasks).await;
@@ -685,9 +691,9 @@ impl Kernel {
                     Err(err) => {
                         event!(self.bus, "arig: {err}");
                         self.fail_startup(err.to_string());
-                        self.bus.emit(Event::OneshotCompleted {
+                        self.bus.emit(Event::OneshotFinished {
                             name: managed.name.clone(),
-                            success: false,
+                            failure: Some("failed".to_string()),
                         });
                         drain_io(&mut managed.io_tasks).await;
                         dump_tail(&self.bus, &managed.name, &managed.tail);
@@ -1364,8 +1370,16 @@ impl Kernel {
         let building = name.to_string();
         let task = tokio::spawn(async move {
             let what = format!("build for '{building}'");
-            let result =
-                run_to_exit(&bus, runtime.as_ref(), &building, &plan, shutdown, &what).await;
+            let result = run_to_exit(
+                &bus,
+                runtime.as_ref(),
+                &building,
+                &plan,
+                shutdown,
+                &what,
+                None,
+            )
+            .await;
             bus.emit(Event::BuildFinished {
                 name: building.clone(),
             });
@@ -1415,9 +1429,18 @@ impl Kernel {
         let shutdown = self.shutdown_rx.clone();
         let running = name.to_string();
         let what = format!("oneshot '{name}'");
+        let wave = steady.wave_of.get(name).copied().unwrap_or(0);
         let task = tokio::spawn(async move {
-            let result =
-                run_to_exit(&bus, runtime.as_ref(), &running, &spec, shutdown, &what).await;
+            let result = run_to_exit(
+                &bus,
+                runtime.as_ref(),
+                &running,
+                &spec,
+                shutdown,
+                &what,
+                Some(wave),
+            )
+            .await;
             let _ = msg_tx.send(KernelMsg::BuildFinished {
                 name: running,
                 seq,
@@ -1783,6 +1806,7 @@ async fn ipc_accept_loop(
     bus: Bus,
     msg_tx: mpsc::UnboundedSender<KernelMsg>,
     answering: mpsc::WeakSender<()>,
+    started_from: Option<String>,
 ) {
     loop {
         let stream = match acceptor.accept().await {
@@ -1794,8 +1818,9 @@ async fn ipc_accept_loop(
         let bus = bus.clone();
         let msg_tx = msg_tx.clone();
         let answering = answering.upgrade();
+        let started_from = started_from.clone();
         tokio::spawn(async move {
-            handle_client(stream, st, sd, bus, msg_tx).await;
+            handle_client(stream, st, sd, bus, msg_tx, started_from).await;
             drop(answering);
         });
     }
@@ -1807,6 +1832,7 @@ async fn handle_client(
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     bus: Bus,
     msg_tx: mpsc::UnboundedSender<KernelMsg>,
+    started_from: Option<String>,
 ) {
     let (rd, mut wr) = tokio::io::split(stream);
     let req = match protocol::read_request(rd).await {
@@ -1822,7 +1848,8 @@ async fn handle_client(
     match req {
         protocol::Request::Ps => {
             let snap = state.snapshot();
-            let _ = protocol::write_response(&mut wr, &protocol::Response::ps(snap)).await;
+            let _ = protocol::write_response(&mut wr, &protocol::Response::ps(snap, started_from))
+                .await;
         }
         protocol::Request::Wait => {
             // No deadline here: the client owns the timeout. A startup that
@@ -1993,7 +2020,8 @@ async fn oneshot_heartbeat(bus: Bus, name: String, last_output: LastOutput) {
 /// build gets the log plumbing and the heartbeat a oneshot gets, since it is
 /// one: a long quiet build must not read as hung, and its output belongs in
 /// the logs under the service's own name. `what` names the thing being run in
-/// what is reported, e.g. "build for 'api'".
+/// what is reported, e.g. "build for 'api'". `wave` is given for a oneshot,
+/// whose row follows the run; a build leaves the row to its service.
 async fn run_to_exit(
     bus: &Bus,
     runtime: &dyn crate::runtime::Runtime,
@@ -2001,11 +2029,30 @@ async fn run_to_exit(
     plan: &ServiceConfig,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     what: &str,
+    wave: Option<usize>,
 ) -> Result<(), String> {
+    let finished = |failure: Option<String>| {
+        if wave.is_some() {
+            bus.emit(Event::OneshotFinished {
+                name: name.to_string(),
+                failure,
+            });
+        }
+    };
     let mut spawned = runtime
         .spawn(name, plan)
         .await
         .map_err(|err| format!("cannot start the {what}: {err}"))?;
+    if let Some(wave) = wave {
+        bus.emit(Event::ServiceStarted {
+            name: name.to_string(),
+            wave,
+            kind: ServiceKind::from(&plan.service_type),
+            pid: spawned.handle.pid(),
+            probed: false,
+            depends_on: plan.depends_on.clone(),
+        });
+    }
 
     let tail = logs::new_tail();
     let last_output: LastOutput = Arc::new(Mutex::new(Instant::now()));
@@ -2028,6 +2075,7 @@ async fn run_to_exit(
     let Some(outcome) = settled else {
         spawned.handle.kill().await;
         drain_io(&mut io_tasks).await;
+        finished(Some("killed".to_string()));
         return Err(format!(
             "the {what} was stopped by the supervisor shutting down"
         ));
@@ -2037,14 +2085,17 @@ async fn run_to_exit(
     match outcome {
         Ok(exit) if exit.success() => {
             event!(bus, "arig: {what} finished");
+            finished(None);
             Ok(())
         }
         Ok(exit) => {
             dump_tail(bus, name, &tail);
+            finished(Some(exit.to_string()));
             Err(format!("{what} failed ({exit})"))
         }
         Err(err) => {
             dump_tail(bus, name, &tail);
+            finished(Some("failed".to_string()));
             Err(err.to_string())
         }
     }
@@ -3101,6 +3152,12 @@ mod tests {
                 stack.command(req).await.expect("run 'migrate'");
 
                 assert_eq!(spawn_count(stack, "migrate"), 2);
+                stack
+                    .until("the row to follow the second run", |s| {
+                        let row = s.row("migrate");
+                        row.restarts == 1 && row.status == "completed"
+                    })
+                    .await;
                 assert_eq!(spawn_count(stack, "api"), 1, "nothing else is touched");
                 assert!(stack.stops().is_empty());
             },
