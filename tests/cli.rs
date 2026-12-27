@@ -501,15 +501,21 @@ fn ps_keeps_a_finished_oneshot_and_names_the_config_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Leaves a file behind two seconds in, unless it is stopped before that.
+/// Leaves a file behind after `MARKS_AFTER` seconds, unless it is stopped
+/// before that. On Windows it has to outlast the grace period a stop allows:
+/// ping answers the ctrl-break it is sent with statistics and carries on, so
+/// it is the kill at the end of that period which stops it.
 const MARKS_IF_LEFT: &str = if cfg!(windows) {
-    "ping -n 3 127.0.0.1 > NUL && echo left > left"
+    "ping -n 9 127.0.0.1 > NUL && echo left > left"
 } else {
     "sleep 2 && echo left > left"
 };
+const MARKS_AFTER: u64 = if cfg!(windows) { 8 } else { 2 };
 
-fn assert_nothing_left(dir: &Path) {
-    std::thread::sleep(std::time::Duration::from_millis(2500));
+/// `since` is from before the stack was started.
+fn assert_nothing_left(dir: &Path, since: std::time::Instant) {
+    let due = std::time::Duration::from_secs(MARKS_AFTER + 2);
+    std::thread::sleep(due.saturating_sub(since.elapsed()));
     assert!(!dir.join("left").exists(), "a process outlived the stack");
 }
 
@@ -522,12 +528,13 @@ fn a_service_that_cannot_start_takes_down_what_already_had() {
         ),
     );
 
+    let since = std::time::Instant::now();
     let up = arig(&dir).arg("up").output().expect("run arig up");
 
     assert!(!up.status.success(), "a failed spawn must fail `up`");
     let stderr = String::from_utf8_lossy(&up.stderr);
     assert!(stderr.contains("cannot start 'second'"), "got: {stderr}");
-    assert_nothing_left(&dir);
+    assert_nothing_left(&dir, since);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -540,10 +547,11 @@ fn a_oneshot_that_fails_takes_down_the_ones_beside_it() {
         ),
     );
 
+    let since = std::time::Instant::now();
     let up = arig(&dir).arg("up").output().expect("run arig up");
 
     assert!(!up.status.success(), "a failed oneshot must fail `up`");
-    assert_nothing_left(&dir);
+    assert_nothing_left(&dir, since);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -553,12 +561,13 @@ fn down_stops_a_oneshot_that_is_still_running() {
         "down-oneshot",
         &format!("services:\n  slow:\n    command: {MARKS_IF_LEFT}\n    type: oneshot\n"),
     );
+    let since = std::time::Instant::now();
     let up = arig(&dir).args(["up", "-d"]).output().expect("run arig up");
     let down = arig(&dir).arg("down").output().expect("run arig down");
 
     assert!(up.status.success(), "up failed");
     assert!(down.status.success(), "down failed");
-    assert_nothing_left(&dir);
+    assert_nothing_left(&dir, since);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
