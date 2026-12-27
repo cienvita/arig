@@ -29,7 +29,7 @@ To replace the binary with the latest release:
 
 To build from source:
 
-    cargo install --git https://github.com/cienvita/arig
+    cargo install arig
 
 ## Usage
 
@@ -231,7 +231,7 @@ conflict.
 
 ## In Rust tests
 
-[`arig-test`](crates/arig-test/README.md) runs a stack for the length of a
+[`arig-test`](https://github.com/cienvita/arig/tree/main/crates/arig-test) runs a stack for the length of a
 test, without needing the `arig` command:
 
     let stack = arig_test::Stack::from_file("arig.yaml").up().unwrap();
@@ -264,7 +264,7 @@ Command surface:
 - [x] Implement `arig down`
 - [x] `--format json` structured output
 - [x] Single-service `stop`, `start`, `restart`, `build`, see
-      [docs/service-lifecycle.md](docs/service-lifecycle.md)
+      [docs/service-lifecycle.md](https://github.com/cienvita/arig/blob/main/docs/service-lifecycle.md)
 - [x] Single-service `status`, `logs`
 - [x] Single-service `env`
 - [x] Crash-restart policy
@@ -292,7 +292,7 @@ A cargo workspace of three crates, under `crates/`:
   the other two need and is not stable.
 - `arig-test`: the helper for tests above
 
-`arig` and `arig-test` have versions of their own. `arig` is released by
+Each has a version of its own, and is on crates.io. `arig` is released by
 pushing a `v*` tag; `arig-test` by pushing an `arig-test-v*` tag, without a
 GitHub release: `arig update` and the installers take the latest release of
 this repository to be the command.
