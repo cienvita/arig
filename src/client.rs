@@ -12,8 +12,11 @@ pub enum Done {
     /// A line saying what happened, for a reader. Carries nothing a script
     /// could not get from the exit status.
     Message(String),
-    /// The rows of `ps`.
-    Services(Vec<ServiceSnapshot>),
+    /// The rows of `ps`, and the config file the stack was started from.
+    Services {
+        rows: Vec<ServiceSnapshot>,
+        config: Option<String>,
+    },
     /// One service's row, with the rest of the stack for what its row says
     /// about its dependencies.
     Service {
@@ -229,12 +232,15 @@ pub async fn ps(workspace: &Path) -> Result<Done> {
     if !resp.ok {
         anyhow::bail!("ps: {}", resp.error.unwrap_or_else(|| "unknown".into()));
     }
-    Ok(Done::Services(resp.services.unwrap_or_default()))
+    Ok(Done::Services {
+        rows: resp.services.unwrap_or_default(),
+        config: resp.config,
+    })
 }
 
 /// One service's row out of what `ps` reports.
 pub async fn status(workspace: &Path, service: &str) -> Result<Done> {
-    let Done::Services(all) = ps(workspace).await? else {
+    let Done::Services { rows: all, .. } = ps(workspace).await? else {
         unreachable!("ps answers with services");
     };
     let Some(row) = all.iter().find(|s| s.name == service).cloned() else {
@@ -348,14 +354,14 @@ fn uptime(service: &ServiceSnapshot) -> String {
 
 /// What is off about a service's dependencies. Stopping one deliberately
 /// leaves its dependents running, so the row is the only place that shows the
-/// connection. A dependency with no row at all is a oneshot that completed,
-/// which is the ordinary case rather than something to report.
+/// connection. A oneshot that completed is the ordinary case rather than
+/// something to report, and has no row at all in an older supervisor's answer.
 fn note(service: &ServiceSnapshot, all: &[ServiceSnapshot]) -> String {
     service
         .depends_on
         .iter()
         .filter_map(|dep| all.iter().find(|s| &s.name == dep))
-        .filter(|dep| dep.status != protocol::RUNNING)
+        .filter(|dep| dep.status != protocol::RUNNING && dep.status != protocol::COMPLETED)
         .map(|dep| format!("dep '{}' {}", dep.name, dep.status))
         .collect::<Vec<_>>()
         .join(", ")
@@ -428,8 +434,19 @@ mod tests {
         assert!(rows.iter().all(|r| note(r, &rows).is_empty()));
     }
 
-    /// A completed oneshot has no row at all, and its dependents are running
-    /// exactly as intended.
+    #[test]
+    fn a_oneshot_is_only_noted_when_it_failed() {
+        let api = row("api", "running", &["migrate"]);
+        let ran = |status| [row("migrate", status, &[]), api.clone()];
+
+        assert!(note(&api, &ran("completed")).is_empty());
+        assert_eq!(
+            note(&api, &ran("exit status: 2")),
+            "dep 'migrate' exit status: 2"
+        );
+    }
+
+    /// What a supervisor that dropped the rows of completed oneshots reports.
     #[test]
     fn a_dependency_that_left_no_row_is_not_a_note() {
         let rows = [row("api", "running", &["migrate"])];

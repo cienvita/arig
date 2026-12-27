@@ -435,3 +435,68 @@ fn down_gives_up_after_its_timeout_and_the_stack_goes_on_stopping() {
     assert!(patient.status.success(), "the default outlasts the hook");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ps_keeps_a_finished_oneshot_and_names_the_config_file() {
+    // Succeeds the first time and fails the second.
+    let once = if cfg!(windows) {
+        "if exist ran (exit 7) else (echo ran > ran)"
+    } else {
+        "test ! -f ran || exit 7; touch ran"
+    };
+    let dir = workspace("ps-oneshot", "services: {}\n");
+    std::fs::write(
+        dir.join("other.yaml"),
+        format!(
+            "services:\n  once:\n    command: {once:?}\n    type: oneshot\n  idle:\n    command: {IDLE}\n    depends_on: [once]\n"
+        ),
+    )
+    .expect("write config");
+    let ps = || {
+        arig(&dir)
+            .args(["ps", "--format", "json"])
+            .output()
+            .expect("run arig ps")
+    };
+    let once_row = |answer: &serde_json::Value| {
+        let rows = answer["services"].as_array().expect("rows");
+        rows.iter()
+            .find(|row| row["name"] == "once")
+            .cloned()
+            .expect("the oneshot has a row")
+    };
+
+    let up = arig(&dir)
+        .args(["-f", "other.yaml", "up", "-d", "--wait"])
+        .output()
+        .expect("run arig up");
+    let before = json(&ps());
+    let run = arig(&dir)
+        .args(["run", "once"])
+        .output()
+        .expect("run arig run");
+    let after = json(&ps());
+    let table = arig(&dir).arg("ps").output().expect("run arig ps");
+    let down = arig(&dir).arg("down").output().expect("run arig down");
+
+    assert!(
+        up.status.success(),
+        "up failed: {}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+    assert!(down.status.success(), "down failed");
+    assert_eq!(once_row(&before)["status"], "completed");
+    assert!(!run.status.success(), "the second run fails");
+    let status = once_row(&after)["status"].to_string();
+    assert!(status.contains('7'), "got: {status}");
+    let config = PathBuf::from(before["config"].as_str().expect("a config path"));
+    assert!(config.is_absolute(), "got: {}", config.display());
+    assert!(config.ends_with("other.yaml"), "got: {}", config.display());
+    let stdout = String::from_utf8_lossy(&table.stdout);
+    assert!(
+        stdout.starts_with("NAME"),
+        "the table comes first: {stdout}"
+    );
+    assert!(String::from_utf8_lossy(&table.stderr).contains("other.yaml"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

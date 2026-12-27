@@ -29,6 +29,8 @@ pub enum ServiceState {
     /// Being rebuilt, with nothing of it running. A build alongside a running
     /// instance leaves the service running, since it is.
     Building,
+    /// A oneshot that has run and succeeded.
+    Completed,
     /// Gone on its own, worded by the runtime that ran it.
     Exited(String),
 }
@@ -41,6 +43,7 @@ impl ServiceState {
             ServiceState::Stopping => "stopping",
             ServiceState::Stopped => "stopped",
             ServiceState::Building => "building",
+            ServiceState::Completed => protocol::COMPLETED,
             ServiceState::Exited(status) => status,
         }
     }
@@ -123,7 +126,9 @@ impl StateTracker {
                 wave: row.wave,
                 pid: row.pid,
                 status: row.state.as_str().to_string(),
-                desired: Some(row.desired.as_str().to_string()),
+                // Nobody wants a oneshot that is done to be up.
+                desired: (row.state != ServiceState::Completed)
+                    .then(|| row.desired.as_str().to_string()),
                 ready: row.ready,
                 restarts: row.restarts,
                 uptime_secs: row.started_at.map(|t| t.elapsed().as_secs()),
@@ -285,10 +290,16 @@ impl StateTracker {
                     service.ready = Readiness::Ready;
                 }
             }
-            // A failed oneshot keeps its row: the supervisor is about to shut
-            // everything down and the row is what `arig ps` shows meanwhile.
-            Event::OneshotCompleted { name, success } if *success => {
-                services.retain(|s| &s.name != name)
+            // The row stays, as the record that it ran and how that went.
+            Event::OneshotFinished { name, failure } => {
+                if let Some(row) = services.iter_mut().find(|s| &s.name == name) {
+                    row.state = match failure {
+                        None => ServiceState::Completed,
+                        Some(status) => ServiceState::Exited(status.clone()),
+                    };
+                    row.pid = None;
+                    row.started_at = None;
+                }
             }
             // Only a service with nothing running has anything to show for a
             // build; one that is up stays up while it builds. A service with
@@ -401,19 +412,15 @@ mod tests {
 
         tracker.apply(&started("migrate", 0, ServiceKind::Oneshot, 11));
         tracker.apply(&started("api", 1, ServiceKind::Service, 22));
-        tracker.apply(&Event::OneshotCompleted {
-            name: "migrate".to_string(),
-            success: true,
-        });
 
         let snapshot = tracker.snapshot();
-        assert_eq!(snapshot.len(), 1);
-        assert_eq!(snapshot[0].name, "api");
-        assert_eq!(snapshot[0].kind, "service");
-        assert_eq!(snapshot[0].wave, 1);
-        assert_eq!(snapshot[0].pid, Some(22));
-        assert_eq!(snapshot[0].status, "running");
-        assert_eq!(snapshot[0].ready, Readiness::Unchecked);
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot[1].name, "api");
+        assert_eq!(snapshot[1].kind, "service");
+        assert_eq!(snapshot[1].wave, 1);
+        assert_eq!(snapshot[1].pid, Some(22));
+        assert_eq!(snapshot[1].status, "running");
+        assert_eq!(snapshot[1].ready, Readiness::Unchecked);
     }
 
     #[test]
@@ -598,16 +605,25 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_oneshot_keeps_its_row() {
+    fn a_oneshot_keeps_its_row_and_says_how_it_went() {
         let tracker = StateTracker::default();
+        let finished = |failure: Option<&str>| Event::OneshotFinished {
+            name: "migrate".to_string(),
+            failure: failure.map(str::to_string),
+        };
 
         tracker.apply(&started("migrate", 0, ServiceKind::Oneshot, 11));
-        tracker.apply(&Event::OneshotCompleted {
-            name: "migrate".to_string(),
-            success: false,
-        });
+        tracker.apply(&finished(None));
+        let row = &tracker.snapshot()[0];
+        assert_eq!(row.status, "completed");
+        assert_eq!((row.pid, row.uptime_secs), (None, None));
+        assert_eq!(row.desired, None);
 
+        tracker.apply(&started("migrate", 0, ServiceKind::Oneshot, 12));
+        assert_eq!(tracker.snapshot()[0].status, "running");
+        tracker.apply(&finished(Some("exit status: 2")));
         assert_eq!(tracker.snapshot().len(), 1);
+        assert_eq!(tracker.snapshot()[0].status, "exit status: 2");
     }
 
     /// A service stopped on purpose and one that died have to look different;

@@ -52,6 +52,10 @@ pub struct Response {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<ServiceSnapshot>>,
+    /// The config file the stack was started from, alongside `services`.
+    /// Absent from a supervisor too old to report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<String>,
 }
 
 impl Response {
@@ -60,6 +64,7 @@ impl Response {
             ok: true,
             error: None,
             services: None,
+            config: None,
         }
     }
 
@@ -68,14 +73,16 @@ impl Response {
             ok: false,
             error: Some(msg.into()),
             services: None,
+            config: None,
         }
     }
 
-    pub fn ps(services: Vec<ServiceSnapshot>) -> Self {
+    pub fn ps(services: Vec<ServiceSnapshot>, config: Option<String>) -> Self {
         Self {
             ok: true,
             error: None,
             services: Some(services),
+            config,
         }
     }
 }
@@ -115,6 +122,10 @@ pub struct ServiceSnapshot {
 /// The `status` a service in ordinary operation reports. Both ends need it:
 /// the supervisor writes it, and `ps` marks dependencies that are not it.
 pub const RUNNING: &str = "running";
+
+/// The `status` of a oneshot that has run and succeeded, which `ps` does not
+/// mark a dependency for either.
+pub const COMPLETED: &str = "completed";
 
 /// Where a service is against its readiness probe. Separate from `status`,
 /// which reports the process: a service can be running and not yet ready.
@@ -167,6 +178,7 @@ mod tests {
         ]}"#;
 
         let resp: Response = serde_json::from_str(older).expect("an older response must parse");
+        assert_eq!(resp.config, None);
         let services = resp.services.expect("the response carries services");
         assert_eq!(services[0].ready, Readiness::Unchecked);
         assert_eq!(services[0].restarts, 0);

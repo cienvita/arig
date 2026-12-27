@@ -153,6 +153,10 @@ reports what was asked for, so a service stopped on purpose reads differently
 from one that died. `RESTARTS`, `UPTIME` and `NOTE` appear when there is
 something to say; `NOTE` marks a row whose dependency is no longer running.
 
+A oneshot that has run stays in the table as `completed`, or with its exit
+status if it failed. `ps` also says which config file the stack was started
+from, on stderr, since two config files in one directory share a supervisor.
+
 `arig down` stops everything. `--timeout` (default 2m) is how long to wait for
 that, and needs to be longer than the slowest `shutdown:` hook. Reaching it
 fails the command; the stack goes on stopping.
@@ -171,7 +175,7 @@ session, read from the log files, so it also works once the stack is down.
 `--format json` makes the commands that talk to a running supervisor (`ps`,
 `status`, `wait`, `down`, `stop`, `start`, `restart`, `build`, `run`) print
 one JSON object on stdout instead of text: `{"ok":true}`, with a `services`
-array for `ps` and `status`, or `{"ok":false,"error":"..."}` and a non-zero
+array for `ps` and `status` and the `config` path for `ps`, or `{"ok":false,"error":"..."}` and a non-zero
 exit on failure.
 
 `arig stop <service>` stops one service and leaves the rest running. It returns
