@@ -12,6 +12,7 @@ mod runtime;
 mod sink;
 mod state;
 mod supervisor;
+mod update;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use client::Done;
@@ -144,6 +145,8 @@ enum Commands {
     },
     /// Print the JSON schema for arig.yaml to stdout
     Schema,
+    /// Replace this binary with the latest GitHub release
+    Update,
     /// Internal: act as a workspace supervisor. Spawned by `arig up --detach`.
     #[command(name = "__supervise", hide = true)]
     Supervise {
@@ -223,6 +226,7 @@ async fn run(cli: Cli) -> anyhow::Result<Option<Done>> {
             cli.command,
             Commands::Init
                 | Commands::Schema
+                | Commands::Update
                 | Commands::Logs { .. }
                 | Commands::Env { .. }
                 | Commands::Up { .. }
@@ -243,6 +247,9 @@ async fn run(cli: Cli) -> anyhow::Result<Option<Done>> {
             println!("{}", serde_json::to_string_pretty(&schema)?);
             Ok(None)
         }
+        Commands::Update => tokio::task::spawn_blocking(update::run)
+            .await?
+            .map(|()| None),
         Commands::Init => init().map(|()| None),
         Commands::Supervise {
             workspace,

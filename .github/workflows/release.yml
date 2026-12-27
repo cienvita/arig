@@ -13,10 +13,19 @@ env:
 
 jobs:
   # The release starts as a draft and stays one: notes are written by hand
-  # and the release is published once they are in.
+  # and the release is published once they are in. The installers and
+  # `arig update` only see published releases.
   draft:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - name: check that the tag matches the crate version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match crate version $version" >&2
+            exit 1
+          fi
       - run: |
           gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
             gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME"
@@ -37,30 +46,37 @@ jobs:
             os: macos-latest
           - target: x86_64-pc-windows-msvc
             os: windows-latest
+            ext: .exe
+            rustflags: -C target-feature=+crt-static
     runs-on: ${{ matrix.os }}
     defaults:
       run:
         shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: package
+      # aws-lc, which the TLS stack is built on, compiles C.
+      - name: install musl compiler
+        if: runner.os == 'Linux'
         run: |
-          name="arig-$GITHUB_REF_NAME-${{ matrix.target }}"
-          mkdir "$name"
-          cp README.md LICENSE-MIT LICENSE-APACHE "$name/"
-          if [ "$RUNNER_OS" = Windows ]; then
-            cp "target/${{ matrix.target }}/release/arig.exe" "$name/"
-            7z a "$name.zip" "$name" > /dev/null
-            archive="$name.zip"
-            sha256sum "$archive" > "$archive.sha256"
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
+      - run: cargo build --release --locked --target "$TARGET"
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+      # The installers and `arig update` fetch these by name.
+      - name: upload
+        run: |
+          asset="arig-$TARGET${{ matrix.ext }}"
+          cp "target/$TARGET/release/arig${{ matrix.ext }}" "$asset"
+          if [ "$RUNNER_OS" = macOS ]; then
+            shasum -a 256 "$asset" > "$asset.sha256"
           else
-            cp "target/${{ matrix.target }}/release/arig" "$name/"
-            tar czf "$name.tar.gz" "$name"
-            archive="$name.tar.gz"
-            shasum -a 256 "$archive" > "$archive.sha256"
+            sha256sum "$asset" > "$asset.sha256"
           fi
-          gh release upload "$GITHUB_REF_NAME" "$archive" "$archive.sha256" --clobber
+          gh release upload "$GITHUB_REF_NAME" "$asset" "$asset.sha256" --clobber

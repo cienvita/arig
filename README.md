@@ -10,10 +10,24 @@ local dev, and emits Kubernetes/Helm manifests for the same config.
 
 ## Install
 
-Download the archive for your platform from the
-[releases page](https://github.com/cienvita/arig/releases) and put `arig` on
-your `PATH`. Builds are published for Linux (x86_64, aarch64; static), macOS
-(x86_64, aarch64) and Windows (x86_64). To build from source:
+Linux and macOS, to `~/.local/bin`:
+
+    curl -fsSL https://raw.githubusercontent.com/cienvita/arig/main/install.sh | sh
+
+Windows, to `%LOCALAPPDATA%\Programs\arig`, which is added to the user
+`PATH`:
+
+    irm https://raw.githubusercontent.com/cienvita/arig/main/install.ps1 | iex
+
+Set `ARIG_INSTALL_DIR` to install somewhere else. Binaries are also on the
+[releases page](https://github.com/cienvita/arig/releases), for Linux
+(x86_64, aarch64; static), macOS (x86_64, aarch64) and Windows (x86_64).
+
+To replace the binary with the latest release:
+
+    arig update
+
+To build from source:
 
     cargo install --git https://github.com/cienvita/arig
 
