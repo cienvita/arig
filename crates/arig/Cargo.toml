@@ -4,6 +4,7 @@ description = "Polyglot service orchestrator"
 readme = "../../README.md"
 version = "0.10.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 keywords = ["orchestrator", "supervisor", "services", "docker", "dev"]

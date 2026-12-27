@@ -3,6 +3,7 @@ name = "arig-test"
 description = "Run an arig stack for the length of a test"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 keywords = ["testing", "integration", "docker", "services", "fixtures"]

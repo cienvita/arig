@@ -4,9 +4,9 @@ A polyglot service orchestrator. Reads a YAML file describing a set of
 services with their commands and dependencies, then builds and runs them
 locally with the right startup ordering.
 
-Early development. Only process supervision and dependency ordering work
-today. The eventual goal is one tool that runs services from source for
-local dev, and emits Kubernetes/Helm manifests for the same config.
+Early development: the config format and the commands may still change. The
+eventual goal is one tool that runs services from source for local dev, and
+emits Kubernetes/Helm manifests for the same config.
 
 ## Install
 
@@ -30,6 +30,9 @@ To replace the binary with the latest release:
 To build from source:
 
     cargo install arig
+
+`arig update` replaces the binary with a prebuilt one, however it was
+installed. To stay with cargo, run `cargo install arig` again instead.
 
 ## Usage
 
@@ -227,7 +230,9 @@ port for both. `env` becomes the container's environment. `command` overrides
 the image's command and is split on whitespace, since a container takes an
 argv rather than a shell line. Containers are removed when the service stops,
 and one left behind by an earlier run is replaced rather than treated as a
-conflict.
+conflict. The name does not include the workspace, so two stacks that each
+have a `db` container cannot be up at once: the second replaces the first's. Ports are published on all the
+host's interfaces, as `docker run -p` does.
 
 ## In Rust tests
 

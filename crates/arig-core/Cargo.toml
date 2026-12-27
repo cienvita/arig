@@ -3,6 +3,7 @@ name = "arig-core"
 description = "The supervisor, config and client behind arig"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 keywords = ["orchestrator", "supervisor", "services"]
