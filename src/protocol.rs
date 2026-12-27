@@ -56,7 +56,38 @@ pub struct Response {
     /// Absent from a supervisor too old to report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<String>,
+    /// Which services an error is about, for one that is about any. Left out
+    /// when empty, which is also what an older supervisor sends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<FailedService>,
 }
+
+/// A service that kept a stack from coming up, and how far it had got.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedService {
+    pub service: String,
+    /// One of the `PHASE_` constants. Free text to a client, which may be
+    /// older than the supervisor and not know them all.
+    pub phase: String,
+}
+
+impl FailedService {
+    pub fn new(service: &str, phase: &str) -> Self {
+        Self {
+            service: service.to_string(),
+            phase: phase.to_string(),
+        }
+    }
+}
+
+/// Its `build:` command.
+pub const PHASE_BUILD: &str = "build";
+/// Spawning it, before it was running at all.
+pub const PHASE_START: &str = "start";
+/// Running: a oneshot that failed, or a service that exited too soon.
+pub const PHASE_RUN: &str = "run";
+/// Its readiness probe.
+pub const PHASE_READY: &str = "ready";
 
 impl Response {
     pub fn ok() -> Self {
@@ -65,6 +96,7 @@ impl Response {
             error: None,
             services: None,
             config: None,
+            failed: Vec::new(),
         }
     }
 
@@ -74,7 +106,14 @@ impl Response {
             error: Some(msg.into()),
             services: None,
             config: None,
+            failed: Vec::new(),
         }
+    }
+
+    /// Say which services an error is about.
+    pub fn about(mut self, failed: Vec<FailedService>) -> Self {
+        self.failed = failed;
+        self
     }
 
     pub fn ps(services: Vec<ServiceSnapshot>, config: Option<String>) -> Self {
@@ -83,6 +122,7 @@ impl Response {
             error: None,
             services: Some(services),
             config,
+            failed: Vec::new(),
         }
     }
 }

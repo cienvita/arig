@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The session-wide log, named to sort above the per-service ones.
-const SESSION_LOG: &str = "_arig";
+pub const SESSION_LOG: &str = "_arig";
 
 pub fn create_session_dir(base: &Path) -> anyhow::Result<PathBuf> {
     let stamp = Local::now().format("%Y%m%d%H%M%S%3f").to_string();

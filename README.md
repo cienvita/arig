@@ -170,13 +170,24 @@ the config file. Nothing checks that what it depends on is running.
 
 `arig logs <service>` prints what the service wrote in the most recent
 session, read from the log files, so it also works once the stack is down.
-`-n N` prints the last N lines and `-f` keeps printing as more arrives.
+Without a service it prints arig's own log: what was built, started and
+stopped, and why. `-n N` prints the last N lines and `-f` keeps printing as
+more arrives.
 
 `--format json` makes the commands that talk to a running supervisor (`ps`,
 `status`, `wait`, `down`, `stop`, `start`, `restart`, `build`, `run`) print
 one JSON object on stdout instead of text: `{"ok":true}`, with a `services`
-array for `ps` and `status` and the `config` path for `ps`, or `{"ok":false,"error":"..."}` and a non-zero
-exit on failure.
+array for `ps` and `status` and the `config` path for `ps`, or
+`{"ok":false,"error":"..."}` and a non-zero exit on failure.
+
+A `wait` that fails also has `failed`, naming each service responsible and
+the phase it was in, or was still in when the timeout ran out:
+
+    {"ok":false,"error":"...","failed":[{"service":"db","phase":"ready"}]}
+
+`build` is its `build:` command, `start` is spawning it, `run` is a oneshot
+that failed or a service that exited too soon, and `ready` is its probe. It is
+left out when no service in particular is to blame.
 
 `arig stop <service>` stops one service and leaves the rest running. It returns
 once the service is actually gone.

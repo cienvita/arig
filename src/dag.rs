@@ -44,7 +44,10 @@ pub fn toposort(config: &ArigConfig) -> anyhow::Result<Vec<Vec<String>>> {
 
     let mut visited = 0;
     while !queue.is_empty() {
-        let wave: Vec<&str> = queue.drain(..).collect();
+        let mut wave: Vec<&str> = queue.drain(..).collect();
+        // The maps above iterate in any order; the same config should start,
+        // and list, its services in the same one every time.
+        wave.sort_unstable();
         visited += wave.len();
 
         for &name in &wave {

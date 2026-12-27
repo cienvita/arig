@@ -140,10 +140,11 @@ enum Commands {
         /// Service to report on
         service: String,
     },
-    /// Print one service's output from the most recent session
+    /// Print one service's output from the most recent session, or arig's own
     Logs {
-        /// Service whose log to print
-        service: String,
+        /// Service whose log to print. Without one, the supervisor's: what it
+        /// built, started and stopped, and why
+        service: Option<String>,
         /// Print only the last N lines
         #[arg(short = 'n', long, value_name = "N")]
         tail: Option<usize>,
@@ -220,7 +221,13 @@ fn report(format: Format, result: anyhow::Result<Option<Done>>) -> i32 {
                 Ok(Some(Done::Services { rows, config })) => protocol::Response::ps(rows, config),
                 Ok(Some(Done::Service { row, .. })) => protocol::Response::ps(vec![row], None),
                 Ok(_) => protocol::Response::ok(),
-                Err(err) => protocol::Response::err(format!("{err:#}")),
+                Err(err) => {
+                    let failed = err
+                        .downcast_ref::<client::NotReady>()
+                        .map(|not_ready| not_ready.failed.clone())
+                        .unwrap_or_default();
+                    protocol::Response::err(format!("{err:#}")).about(failed)
+                }
             };
             match serde_json::to_string(&response) {
                 Ok(body) => println!("{body}"),
@@ -331,7 +338,7 @@ async fn run(cli: Cli) -> anyhow::Result<Option<Done>> {
             follow,
         } => {
             let config = config::ArigConfig::load(&cli.file)?;
-            logs::logs(&config, &service, tail, follow).map(|()| None)
+            logs::logs(&config, service.as_deref(), tail, follow).map(|()| None)
         }
         Commands::Env { service } => {
             let config = config::ArigConfig::load(&cli.file)?;

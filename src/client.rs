@@ -1,5 +1,5 @@
 use crate::ipc;
-use crate::protocol::{self, Request, ServiceSnapshot};
+use crate::protocol::{self, FailedService, Readiness, Request, ServiceSnapshot};
 use anyhow::{Context, Result};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -51,6 +51,43 @@ pub async fn down(workspace: &Path, timeout: Duration) -> Result<Done> {
     Ok(Done::Message("stopped".to_string()))
 }
 
+/// A stack that did not come up, or not in time, with the services that is
+/// down to. An error of its own so the json can carry them as data.
+#[derive(Debug)]
+pub struct NotReady {
+    message: String,
+    pub failed: Vec<FailedService>,
+}
+
+impl std::fmt::Display for NotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NotReady {}
+
+/// How long to spend finding out what a `wait` that ran out was waiting for.
+const PENDING_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// What a stack that is still coming up is waiting for, read off its rows. A
+/// service it has not got to yet has none, and one whose image is being pulled
+/// does not either, so there may be nothing to name.
+fn still_pending(rows: &[ServiceSnapshot]) -> Vec<FailedService> {
+    rows.iter()
+        .filter_map(|row| {
+            let phase = match row.status.as_str() {
+                "building" => protocol::PHASE_BUILD,
+                "starting" => protocol::PHASE_START,
+                protocol::RUNNING if row.kind == "oneshot" => protocol::PHASE_RUN,
+                protocol::RUNNING if row.ready == Readiness::Pending => protocol::PHASE_READY,
+                _ => return None,
+            };
+            Some(FailedService::new(&row.name, phase))
+        })
+        .collect()
+}
+
 /// Block until the supervisor reports every wave up and every probe passed.
 pub async fn wait(workspace: &Path, timeout: Duration) -> Result<Done> {
     let endpoint = ipc::Endpoint::for_workspace(workspace)?;
@@ -66,10 +103,24 @@ pub async fn wait(workspace: &Path, timeout: Duration) -> Result<Done> {
         // A supervisor that dies outright answers nothing, so the reason for
         // it is only in its log.
         Ok(resp) => resp.with_context(|| format!("check {} for details", log.display()))?,
-        Err(_) => anyhow::bail!(
-            "services were not ready within {}",
-            humantime::format_duration(timeout)
-        ),
+        Err(_) => {
+            let failed = match tokio::time::timeout(PENDING_TIMEOUT, ps(workspace)).await {
+                Ok(Ok(Done::Services { rows, .. })) => still_pending(&rows),
+                _ => Vec::new(),
+            };
+            let mut message = format!(
+                "services were not ready within {}",
+                humantime::format_duration(timeout)
+            );
+            if !failed.is_empty() {
+                let names: Vec<String> = failed
+                    .iter()
+                    .map(|f| format!("'{}' ({})", f.service, f.phase))
+                    .collect();
+                message.push_str(&format!("; still waiting on {}", names.join(", ")));
+            }
+            return Err(NotReady { message, failed }.into());
+        }
     };
     if !resp.ok {
         let reason = resp.error.unwrap_or_else(|| "unknown".into());
@@ -77,7 +128,11 @@ pub async fn wait(workspace: &Path, timeout: Duration) -> Result<Done> {
         if predates(&reason) {
             anyhow::bail!("wait: {}", explain(Some(reason), "wait"));
         }
-        anyhow::bail!("wait: {reason}. check {} for details", log.display());
+        return Err(NotReady {
+            message: format!("wait: {reason}. check {} for details", log.display()),
+            failed: resp.failed,
+        }
+        .into());
     }
     Ok(Done::Message("ready".to_string()))
 }
@@ -417,6 +472,27 @@ mod tests {
                 "db       0        1  service  running  -        up              0       -\n",
                 "api      0        1  service  running  pending  up              3  1m 30s",
             )
+        );
+    }
+
+    #[test]
+    fn a_stack_still_coming_up_says_what_it_is_waiting_for() {
+        let mut probing = row("db", "running", &[]);
+        probing.ready = Readiness::Pending;
+        let mut migrating = row("migrate", "running", &[]);
+        migrating.kind = "oneshot".to_string();
+        let rows = [
+            probing,
+            migrating,
+            row("api", "building", &[]),
+            row("up", "running", &[]),
+            row("done", "completed", &[]),
+        ];
+
+        assert_eq!(
+            still_pending(&rows),
+            [("db", "ready"), ("migrate", "run"), ("api", "build")]
+                .map(|(name, phase)| FailedService::new(name, phase))
         );
     }
 
