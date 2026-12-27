@@ -96,7 +96,12 @@ fn a_stack_that_does_not_come_up_says_what_failed_and_shows_the_log() {
     let shown = format!("{err:?}");
     assert!(shown.contains("oneshot 'job' failed"), "got: {shown}");
     assert!(shown.contains("[job] no such table"), "got: {shown}");
-    assert!(shown.contains("arig: idle stopped"), "got: {shown}");
+    // ping answers a ctrl-break and carries on, so on Windows it is killed.
+    let stopped = match cfg!(windows) {
+        true => "arig: idle did not stop in time, force killing",
+        false => "arig: idle stopped",
+    };
+    assert!(shown.contains(stopped), "got: {shown}");
     let Error::NotReady { failed, .. } = err else {
         panic!("got: {err}");
     };
