@@ -6,7 +6,7 @@ use crate::config::{ArigConfig, RestartPolicy, ServiceConfig, ServiceType};
 use crate::dag;
 use crate::event::{Bus, Event, ServiceKind, event};
 use crate::ipc;
-use crate::probe::ReadyCheck;
+use crate::probe::{HostContext, ReadyCheck};
 use crate::protocol;
 use crate::registry::{BoundProbe, Registry};
 use crate::runtime::{Exit, RunningService, StopOutcome};
@@ -362,9 +362,13 @@ impl Kernel {
         let Some(spec) = &service.ready else {
             return Ok(None);
         };
+        let context = HostContext {
+            working_dir: service.working_dir.clone(),
+            env: service.env.clone(),
+        };
         let bound = self
             .registry
-            .ready_check(spec)
+            .ready_check(spec, &context)
             .with_context(|| format!("service '{name}'"))?;
         Ok(bound.map(|probe| PendingProbe {
             probe,
@@ -2237,7 +2241,11 @@ mod tests {
             spec.tcp.is_some()
         }
 
-        fn prepare(&self, spec: &ReadyProbe) -> anyhow::Result<Box<dyn ReadyCheck>> {
+        fn prepare(
+            &self,
+            spec: &ReadyProbe,
+            _context: &HostContext,
+        ) -> anyhow::Result<Box<dyn ReadyCheck>> {
             Ok(Box::new(FakeCheck {
                 target: spec.tcp.clone().unwrap_or_default(),
                 passes: self.passes.clone(),
@@ -2290,6 +2298,7 @@ mod tests {
         ReadyProbe {
             tcp: Some("wherever:1".to_string()),
             http: None,
+            command: None,
             timeout,
         }
     }

@@ -3,10 +3,12 @@
 use super::{Exit, OutputStream, RunningService, Runtime, SpawnedService, StopOutcome};
 use crate::config::{ServiceConfig, ServiceType};
 use crate::event::{Bus, event};
+use crate::probe::HostContext;
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 /// The name this runtime registers under.
@@ -255,6 +257,112 @@ fn spawn_child(service: &ServiceConfig) -> anyhow::Result<tokio::process::Child>
     configure_child(&mut cmd);
 
     Ok(cmd.spawn()?)
+}
+
+/// How much of a command's output `run_to_exit` keeps: the end of it.
+const OUTPUT_TAIL: usize = 4096;
+
+/// How long output may keep arriving after the command itself has exited.
+/// Bounded because work left in the background holds the pipes open.
+const OUTPUT_DRAIN: Duration = Duration::from_millis(200);
+
+/// Run one shell line to its exit and hand back the end of what it printed.
+/// Dropping the future before then kills the command and what it started, so
+/// a caller may put a limit on it or abandon it.
+pub async fn run_to_exit(command: &str, context: &HostContext) -> std::io::Result<(Exit, String)> {
+    let mut cmd = Command::new(shell_program());
+    cmd.args(shell_args(command))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(dir) = &context.working_dir {
+        cmd.current_dir(dir);
+    }
+    cmd.envs(&context.env);
+    configure_child(&mut cmd);
+
+    let child = cmd.spawn()?;
+    let mut tree = KillOnDrop {
+        // A failure leaves the kill reaching the shell alone. One that has
+        // exited already cannot be adopted and does not need to be.
+        #[cfg(windows)]
+        job: win::Job::adopt(&child).ok(),
+        child,
+    };
+    let stdout = tree.child.stdout.take();
+    let stderr = tree.child.stderr.take();
+
+    let mut tail = Vec::new();
+    let status = {
+        let reading = read_tail(stdout, stderr, &mut tail);
+        tokio::pin!(reading);
+        let mut ended = false;
+        let status = loop {
+            tokio::select! {
+                status = tree.child.wait() => break status?,
+                _ = &mut reading, if !ended => ended = true,
+            }
+        };
+        if !ended {
+            let _ = tokio::time::timeout(OUTPUT_DRAIN, &mut reading).await;
+        }
+        status
+    };
+    Ok((status.into(), String::from_utf8_lossy(&tail).into_owned()))
+}
+
+/// Read both streams until they end, keeping the last `OUTPUT_TAIL` bytes.
+async fn read_tail(
+    mut stdout: Option<impl AsyncRead + Unpin>,
+    mut stderr: Option<impl AsyncRead + Unpin>,
+    tail: &mut Vec<u8>,
+) {
+    async fn read(stream: &mut Option<impl AsyncRead + Unpin>, buf: &mut [u8]) -> usize {
+        match stream {
+            // An error ends the stream as far as anyone here is concerned.
+            Some(stream) => stream.read(buf).await.unwrap_or(0),
+            None => 0,
+        }
+    }
+
+    let (mut out, mut err) = ([0u8; 1024], [0u8; 1024]);
+    while stdout.is_some() || stderr.is_some() {
+        tokio::select! {
+            n = read(&mut stdout, &mut out), if stdout.is_some() => match n {
+                0 => stdout = None,
+                n => tail.extend_from_slice(&out[..n]),
+            },
+            n = read(&mut stderr, &mut err), if stderr.is_some() => match n {
+                0 => stderr = None,
+                n => tail.extend_from_slice(&err[..n]),
+            },
+        }
+        let excess = tail.len().saturating_sub(OUTPUT_TAIL);
+        tail.drain(..excess);
+    }
+}
+
+/// A command that must not outlive whoever is waiting on it.
+struct KillOnDrop {
+    child: tokio::process::Child,
+    #[cfg(windows)]
+    job: Option<win::Job>,
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        // No pid once it has been reaped: it finished, and what it left
+        // running in the background it left on purpose.
+        let Some(pid) = self.child.id() else {
+            return;
+        };
+        kill_process_group(pid);
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+    }
 }
 
 /// Ask a child to stop: CTRL_BREAK on Windows, SIGTERM to its process group on

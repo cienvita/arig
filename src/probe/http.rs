@@ -3,7 +3,7 @@
 //! Plain HTTP only, spoken directly over a TCP connection: a health endpoint
 //! on a local port needs one request line and one status line, not a client.
 
-use super::{Probe, ReadyCheck};
+use super::{HostContext, Probe, ReadyCheck};
 use crate::config::ReadyProbe;
 use async_trait::async_trait;
 use std::time::Duration;
@@ -31,7 +31,11 @@ impl Probe for HttpProbe {
         spec.http.is_some()
     }
 
-    fn prepare(&self, spec: &ReadyProbe) -> anyhow::Result<Box<dyn ReadyCheck>> {
+    fn prepare(
+        &self,
+        spec: &ReadyProbe,
+        _context: &HostContext,
+    ) -> anyhow::Result<Box<dyn ReadyCheck>> {
         let url = spec
             .http
             .clone()
@@ -145,13 +149,14 @@ mod tests {
     fn spec(http: Option<&str>) -> ReadyProbe {
         ReadyProbe {
             tcp: None,
+            command: None,
             http: http.map(|s| s.to_string()),
             timeout: Duration::from_secs(60),
         }
     }
 
     fn rejected(url: &str) -> String {
-        match HttpProbe.prepare(&spec(Some(url))) {
+        match HttpProbe.prepare(&spec(Some(url)), &HostContext::default()) {
             Ok(_) => panic!("'{url}' must be rejected"),
             Err(err) => err.to_string(),
         }
@@ -184,7 +189,7 @@ mod tests {
 
     async fn check(url: &str) -> Result<(), String> {
         HttpProbe
-            .prepare(&spec(Some(url)))
+            .prepare(&spec(Some(url)), &HostContext::default())
             .expect("prepare")
             .check()
             .await

@@ -45,7 +45,7 @@ Reads `arig.yaml` in the current directory. Example:
         env:
           POSTGRES_PASSWORD: dev
         ready:
-          tcp: 127.0.0.1:5432
+          command: docker exec arig-db pg_isready -h 127.0.0.1
 
       migrate:
         command: ./scripts/migrate.sh
@@ -60,14 +60,21 @@ Reads `arig.yaml` in the current directory. Example:
 
 A `ready:` block holds a service's dependents back until it passes. `tcp:`
 passes once the address accepts a connection. `http:` passes once a GET on
-the URL answers with a status from 200 to 399; plain `http://` only. `timeout:`
-(default 1m) is how long to keep retrying before the start fails.
+the URL answers with a status from 200 to 399; plain `http://` only.
+`command:` passes once the command exits 0. A block takes one of the three.
+`timeout:` (default 1m) is how long to keep retrying before the start fails.
 
     api:
       command: cargo run
       ready:
         http: http://127.0.0.1:8080/healthz
         timeout: 30s
+
+A published container port accepts connections before the server behind it
+does, so `command:` with the server's own client is the better check there.
+It runs on the host through the system shell, in the service's `working_dir`
+with its `env`, whatever the runtime. A run still going after 10s is killed,
+along with what it started, and counts as a failed attempt.
 
 An `env:` value can refer to where another service is reached, with
 `${name.host}` and `${name.port}`:
@@ -217,6 +224,7 @@ Near-term:
 - [x] Resolve `working_dir` against the yaml file's directory
 - [x] TCP health checks with readiness gating
 - [x] HTTP health checks
+- [x] Command health checks
 - [ ] Template rendering for `.arig/templates` -> `.arig/generated`
 - [x] Env references to other services, `${name.host}` and `${name.port}`
 
