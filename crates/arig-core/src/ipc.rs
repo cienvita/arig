@@ -221,6 +221,40 @@ pub fn cleanup(endpoint: &Endpoint) {
     }
 }
 
+/// Wait until the workspace can be bound again, after its listener has been
+/// dropped. Nothing to wait for on unix.
+///
+/// Windows closes a pipe that was waiting for a client only once it has
+/// cancelled the wait, which is some time after the drop. A supervisor
+/// starting in between would be told that this one is still running.
+pub async fn released(endpoint: &Endpoint) {
+    #[cfg(windows)]
+    {
+        const ATTEMPTS: u32 = 200;
+        const INTERVAL: Duration = Duration::from_millis(5);
+
+        for _ in 0..ATTEMPTS {
+            if !pipe_exists(&endpoint.address) {
+                return;
+            }
+            tokio::time::sleep(INTERVAL).await;
+        }
+    }
+    #[cfg(unix)]
+    let _ = endpoint;
+}
+
+/// Looked up in the list of pipes, since opening one to see would connect to
+/// it.
+#[cfg(windows)]
+fn pipe_exists(address: &str) -> bool {
+    const PIPES: &str = r"\\.\pipe\";
+
+    let name = address.strip_prefix(PIPES).unwrap_or(address);
+    std::fs::read_dir(PIPES)
+        .is_ok_and(|mut pipes| pipes.any(|pipe| pipe.is_ok_and(|pipe| pipe.file_name() == name)))
+}
+
 /// Hides per-platform accept idioms: Unix listeners hand out streams forever,
 /// Windows named pipes serve one client per instance and must reserve the next
 /// before releasing the old one.
@@ -342,6 +376,25 @@ pub async fn wait_ready(endpoint: &Endpoint, timeout: Duration) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_workspace_can_be_bound_again_once_it_is_released() {
+        let endpoint = Endpoint {
+            address: format!(r"\\.\pipe\arig-test-released-{}", std::process::id()),
+        };
+        for round in 0..200 {
+            let listener = bind(&endpoint).unwrap_or_else(|e| panic!("round {round}: {e:#}"));
+            assert!(pipe_exists(&endpoint.address));
+            let mut acceptor = Acceptor::new(listener, endpoint.address.clone());
+            let accepting = tokio::spawn(async move { acceptor.accept().await.map(drop) });
+            tokio::task::yield_now().await;
+            accepting.abort();
+            let _ = accepting.await;
+
+            released(&endpoint).await;
+        }
+    }
 
     #[test]
     fn endpoint_is_stable_for_same_workspace() {

@@ -415,6 +415,7 @@ impl Supervisor {
                 accepting.abort();
                 let _ = accepting.await;
                 drop(ipc_cleanup);
+                ipc::released(&endpoint).await;
                 result
             }
         });

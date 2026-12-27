@@ -241,6 +241,10 @@ impl ProcessChild {
             if let Some(pid) = self.leader {
                 unix::group_gone(pid).await;
             }
+            #[cfg(windows)]
+            if let Some(job) = &self.job {
+                job.gone().await;
+            }
             status
         };
         match tokio::time::timeout(grace, stopped).await {
@@ -450,7 +454,8 @@ mod win {
         CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent, GetConsoleWindow,
     };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JobObjectBasicAccountingInformation, QueryInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
 
@@ -486,6 +491,36 @@ mod win {
                     return Err(err);
                 }
                 Ok(Self(job))
+            }
+        }
+
+        /// Wait until every process in the job has ended. No limit: the caller
+        /// has one.
+        pub async fn gone(&self) {
+            const INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
+            while self.active() > 0 {
+                tokio::time::sleep(INTERVAL).await;
+            }
+        }
+
+        /// How many processes are running in the job. None if it cannot be
+        /// asked, which is no reason to hold up a stop.
+        fn active(&self) -> u32 {
+            // Plain counters, for which all zeroes is a value.
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+            let answered = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicAccountingInformation,
+                    (&raw mut info).cast(),
+                    size_of_val(&info) as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            match answered {
+                0 => 0,
+                _ => info.ActiveProcesses,
             }
         }
 
@@ -824,6 +859,50 @@ mod tests {
         let ended =
             tokio::time::timeout(Duration::from_secs(10), stderr.read_to_end(&mut rest)).await;
         assert!(ended.is_ok(), "what the shell launched outlived the kill");
+    }
+
+    /// `start /b` leaves the program running and lets the shell exit, and ping
+    /// carries on after a ctrl-break.
+    #[cfg(windows)]
+    async fn stop_what_the_shell_left(pings: u32) -> (StopOutcome, Duration, bool) {
+        use tokio::io::AsyncReadExt;
+
+        let command = format!("start /b ping -n {pings} 127.0.0.1 > NUL");
+        let mut spawned = ProcessRuntime::new(Bus::new(1))
+            .spawn("api", &svc(&command, ServiceType::Service))
+            .await
+            .expect("spawn");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let asked = std::time::Instant::now();
+        spawned.handle.begin_stop();
+        let outcome = spawned.handle.finish_stop().await;
+        let took = asked.elapsed();
+
+        // Held by ping for as long as it runs.
+        let mut stderr = spawned.stderr.take().expect("stderr is piped");
+        let mut rest = Vec::new();
+        let ended = tokio::time::timeout(Duration::from_secs(1), stderr.read_to_end(&mut rest));
+        (outcome, took, ended.await.is_ok())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_program_that_outlives_its_shell_is_stopped_too() {
+        let (outcome, _, gone) = stop_what_the_shell_left(60).await;
+
+        assert!(matches!(outcome, StopOutcome::Killed));
+        assert!(gone, "the program outlived the stop");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_stop_waits_for_a_program_that_is_still_finishing() {
+        let (outcome, took, gone) = stop_what_the_shell_left(4).await;
+
+        assert!(matches!(outcome, StopOutcome::Exited(_)));
+        assert!(took >= Duration::from_secs(1), "took {took:?}");
+        assert!(gone, "the program outlived the stop");
     }
 
     #[tokio::test]
