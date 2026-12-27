@@ -1,8 +1,10 @@
-//! `arig logs`: print what the file sink wrote for one service. Reads the
+//! `arig logs`: print what the file sink wrote for one service, or for the
+//! supervisor itself. Reads the
 //! files directly, so it works with no supervisor running and shows the last
 //! session's output after a stack has gone down.
 
 use crate::config::ArigConfig;
+use crate::sink::file::SESSION_LOG;
 use anyhow::{Context, Result};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
@@ -12,18 +14,26 @@ use std::time::Duration;
 /// How often a followed log is checked for more.
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(200);
 
-pub fn logs(config: &ArigConfig, service: &str, tail: Option<usize>, follow: bool) -> Result<()> {
+pub fn logs(
+    config: &ArigConfig,
+    service: Option<&str>,
+    tail: Option<usize>,
+    follow: bool,
+) -> Result<()> {
     // Also what keeps the name from being anything but a file in the session
     // directory: it has to be a key in the config.
-    if !config.services.contains_key(service) {
+    if let Some(service) = service
+        && !config.services.contains_key(service)
+    {
         anyhow::bail!("no service '{service}' in this stack");
     }
     let session = latest_session(&config.dirs.logs)?;
-    let path = session.join(format!("{service}.log"));
+    let path = session.join(format!("{}.log", service.unwrap_or(SESSION_LOG)));
     let mut file = match File::open(&path) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => anyhow::bail!(
-            "'{service}' has written no log in {}; it has not started in that session",
+            "{} has written no log in {}; it has not started in that session",
+            service.map_or("the supervisor".to_string(), |name| format!("'{name}'")),
             session.display()
         ),
         Err(err) => return Err(err).with_context(|| format!("open {}", path.display())),

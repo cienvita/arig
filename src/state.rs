@@ -1,5 +1,5 @@
 use crate::event::{Bus, Event};
-use crate::protocol::{self, Readiness, ServiceSnapshot};
+use crate::protocol::{self, FailedService, Readiness, ServiceSnapshot};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::broadcast::error::RecvError;
@@ -13,7 +13,25 @@ use tokio::sync::watch;
 pub enum Startup {
     Pending,
     Ready,
-    Failed(String),
+    Failed(Failure),
+}
+
+/// Why a stack did not come up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub reason: String,
+    /// The services at fault, and what each was doing. Empty when it was not
+    /// down to any one of them.
+    pub services: Vec<FailedService>,
+}
+
+impl From<String> for Failure {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            services: Vec::new(),
+        }
+    }
 }
 
 /// Where a service is in its lifecycle. Rendered into the wire `status`
@@ -178,7 +196,7 @@ impl StateTracker {
                 // Ready without `built` cannot happen today, but a Ready
                 // stack has self-evidently finished building.
                 Startup::Ready => return Ok(()),
-                Startup::Failed(reason) => return Err(reason.clone()),
+                Startup::Failed(failure) => return Err(failure.reason.clone()),
             }
             tokio::select! {
                 changed = built.changed() => {
@@ -207,7 +225,7 @@ impl StateTracker {
                 }
             }
             if rx.changed().await.is_err() {
-                return Startup::Failed("supervisor stopped".to_string());
+                return Startup::Failed("supervisor stopped".to_string().into());
             }
         }
     }
@@ -542,7 +560,7 @@ mod tests {
             async move { tracker.wait_built().await }
         });
 
-        tracker.finish_startup(Startup::Failed("build for 'api' failed".to_string()));
+        tracker.finish_startup(Startup::Failed("build for 'api' failed".to_string().into()));
         assert_eq!(
             waiter.await.expect("waiter task"),
             Err("build for 'api' failed".to_string())
@@ -570,11 +588,11 @@ mod tests {
     #[tokio::test]
     async fn a_failed_startup_carries_its_reason() {
         let tracker = StateTracker::default();
-        tracker.finish_startup(Startup::Failed("probe gave up".to_string()));
+        tracker.finish_startup(Startup::Failed("probe gave up".to_string().into()));
 
         assert_eq!(
             tracker.wait_startup().await,
-            Startup::Failed("probe gave up".to_string())
+            Startup::Failed("probe gave up".to_string().into())
         );
     }
 
@@ -584,7 +602,7 @@ mod tests {
         tracker.finish_startup(Startup::Ready);
         // The stack came up and then broke. `arig wait` has already been
         // answered, and startup is not retroactively a failure.
-        tracker.finish_startup(Startup::Failed("too late".to_string()));
+        tracker.finish_startup(Startup::Failed("too late".to_string().into()));
 
         assert_eq!(tracker.wait_startup().await, Startup::Ready);
     }

@@ -7,11 +7,11 @@ use crate::dag;
 use crate::event::{Bus, Event, ServiceKind, event};
 use crate::ipc;
 use crate::probe::{HostContext, ReadyCheck};
-use crate::protocol;
+use crate::protocol::{self, FailedService};
 use crate::registry::{BoundProbe, Registry};
 use crate::runtime::{Exit, RunningService, StopOutcome};
 use crate::sink;
-use crate::state::{self, Startup, StateTracker};
+use crate::state::{self, Failure, Startup, StateTracker};
 use anyhow::Context;
 use futures::future::select_all;
 use logs::{LastOutput, LogTail};
@@ -316,8 +316,12 @@ pub async fn up(
     // rather than the closed connection it would get when we exit. A startup
     // that already settled keeps its verdict.
     state.finish_startup(match &result {
-        Ok(()) => Startup::Failed("supervisor stopped before startup finished".to_string()),
-        Err(err) => Startup::Failed(err.to_string()),
+        Ok(()) => Startup::Failed(
+            "supervisor stopped before startup finished"
+                .to_string()
+                .into(),
+        ),
+        Err(err) => Startup::Failed(err.to_string().into()),
     });
 
     // The answer is written by the client's own task, which exiting would cut
@@ -522,11 +526,19 @@ impl Kernel {
                 let what = format!("build for '{name}'");
                 let result =
                     run_to_exit(&bus, runner.as_ref(), &name, &plan, shutdown, &what, None).await;
-                bus.emit(Event::BuildFinished { name });
-                result
+                bus.emit(Event::BuildFinished { name: name.clone() });
+                (name, result)
             }
         });
 
+        type Built = Vec<(String, Result<(), String>)>;
+        let at_fault = |results: &Built| {
+            results
+                .iter()
+                .filter(|(_, result)| result.is_err())
+                .map(|(name, _)| FailedService::new(name, protocol::PHASE_BUILD))
+                .collect()
+        };
         let mut all = Box::pin(futures::future::join_all(builds));
         let results = tokio::select! {
             results = &mut all => results,
@@ -535,11 +547,14 @@ impl Kernel {
                 // so tell them the stack is going down, which is true, and
                 // collect them before reporting.
                 let _ = self.shutdown_tx.send(true);
-                all.await;
-                return Err(self.startup_failure(format!(
-                    "builds did not finish within {}",
-                    humantime::format_duration(self.build_timeout)
-                )));
+                let results = all.await;
+                return Err(self.startup_failure(
+                    format!(
+                        "builds did not finish within {}",
+                        humantime::format_duration(self.build_timeout)
+                    ),
+                    at_fault(&results),
+                ));
             }
         };
 
@@ -557,23 +572,30 @@ impl Kernel {
 
         // Every failure, not just the first: three broken builds are three
         // things to fix, and the next `up` should not find them one at a time.
-        let failures: Vec<String> = results.into_iter().filter_map(Result::err).collect();
+        let services = at_fault(&results);
+        let failures: Vec<String> = results
+            .into_iter()
+            .filter_map(|(_, result)| result.err())
+            .collect();
         match failures.is_empty() {
             true => Ok(Builds::Done),
-            false => Err(self.startup_failure(failures.join("; "))),
+            false => Err(self.startup_failure(failures.join("; "), services)),
         }
     }
 
     /// Fail startup now, so anything blocked in `arig wait` hears the reason
     /// before the shutdown that follows rather than after it.
-    fn fail_startup(&self, reason: impl Into<String>) {
-        self.state.finish_startup(Startup::Failed(reason.into()));
+    fn fail_startup(&self, reason: impl Into<String>, services: Vec<FailedService>) {
+        self.state.finish_startup(Startup::Failed(Failure {
+            reason: reason.into(),
+            services,
+        }));
     }
 
     /// Record a startup failure and return it, for the paths that report the
     /// same reason to `arig wait` and to their own caller.
-    fn startup_failure(&self, reason: String) -> anyhow::Error {
-        self.fail_startup(reason.clone());
+    fn startup_failure(&self, reason: String, services: Vec<FailedService>) -> anyhow::Error {
+        self.fail_startup(reason.clone(), services);
         anyhow::anyhow!(reason)
     }
 
@@ -625,16 +647,27 @@ impl Kernel {
         let mut children: Vec<ManagedChild> = Vec::new();
 
         for (wave_idx, wave) in waves.iter().enumerate() {
-            let mut wave_oneshots: Vec<ManagedChild> = Vec::new();
+            let mut wave_oneshots: VecDeque<ManagedChild> = VecDeque::new();
             let mut wave_probes: Vec<(String, PendingProbe)> = Vec::new();
 
             for name in wave {
                 let service = &self.config.services[name];
                 let probed = probes.contains_key(name.as_str());
-                let managed = self.spawn_service(name, service, wave_idx, probed).await?;
+                let managed = match self.spawn_service(name, service, wave_idx, probed).await {
+                    Ok(managed) => managed,
+                    Err(err) => {
+                        let reason = format!("cannot start '{name}': {err:#}");
+                        event!(self.bus, "arig: {reason}");
+                        let failed = FailedService::new(name, protocol::PHASE_START);
+                        let failure = self.startup_failure(reason, vec![failed]);
+                        children.extend(wave_oneshots);
+                        shutdown(&self.bus, &mut children, None).await;
+                        return Err(failure);
+                    }
+                };
 
                 if service.service_type == ServiceType::Oneshot {
-                    wave_oneshots.push(managed);
+                    wave_oneshots.push_back(managed);
                 } else {
                     if let Some(pending) = probes.remove(name.as_str()) {
                         wave_probes.push((name.clone(), pending));
@@ -643,8 +676,10 @@ impl Kernel {
                 }
             }
 
-            // Wait for all oneshots in this wave to finish before next wave
-            for mut managed in wave_oneshots {
+            // Wait for all oneshots in this wave to finish before next wave.
+            // They all run at once, so on the way out the ones not waited for
+            // yet join the children, to be stopped along with them.
+            while let Some(mut managed) = wave_oneshots.pop_front() {
                 let mut rx = self.shutdown_rx.clone();
                 let timeout = self.config.services[&managed.name].timeout;
                 let wait = wait_oneshot(
@@ -658,6 +693,8 @@ impl Kernel {
                     r = wait => r,
                     _ = rx.changed() => {
                         event!(self.bus, "\narig: shutting down...");
+                        children.push(managed);
+                        children.extend(wave_oneshots);
                         shutdown(&self.bus, &mut children, None).await;
                         event!(self.bus, "arig: all services stopped.");
                         return Ok(());
@@ -682,21 +719,29 @@ impl Kernel {
                             name: managed.name.clone(),
                             failure: Some(status.to_string()),
                         });
-                        self.fail_startup(format!("oneshot '{}' failed", managed.name));
+                        self.fail_startup(
+                            format!("oneshot '{}' failed", managed.name),
+                            vec![FailedService::new(&managed.name, protocol::PHASE_RUN)],
+                        );
                         drain_io(&mut managed.io_tasks).await;
                         dump_tail(&self.bus, &managed.name, &managed.tail);
+                        children.extend(wave_oneshots);
                         shutdown(&self.bus, &mut children, None).await;
                         anyhow::bail!("oneshot '{}' failed", managed.name);
                     }
                     Err(err) => {
                         event!(self.bus, "arig: {err}");
-                        self.fail_startup(err.to_string());
+                        self.fail_startup(
+                            err.to_string(),
+                            vec![FailedService::new(&managed.name, protocol::PHASE_RUN)],
+                        );
                         self.bus.emit(Event::OneshotFinished {
                             name: managed.name.clone(),
                             failure: Some("failed".to_string()),
                         });
                         drain_io(&mut managed.io_tasks).await;
                         dump_tail(&self.bus, &managed.name, &managed.tail);
+                        children.extend(wave_oneshots);
                         shutdown(&self.bus, &mut children, None).await;
                         anyhow::bail!("oneshot '{}' failed", managed.name);
                     }
@@ -718,7 +763,10 @@ impl Kernel {
 
                 if let Err(err) = result {
                     event!(self.bus, "arig: {err}");
-                    self.fail_startup(err.to_string());
+                    self.fail_startup(
+                        err.to_string(),
+                        vec![FailedService::new(&name, protocol::PHASE_READY)],
+                    );
                     if let Some(idx) = children.iter().position(|c| c.name == name) {
                         drain_io(&mut children[idx].io_tasks).await;
                         let n = children[idx].name.clone();
@@ -735,7 +783,10 @@ impl Kernel {
         // before calling the stack ready.
         if let Some(idx) = self.exited_during_startup(&mut children).await {
             let name = children[idx].name.clone();
-            self.fail_startup(format!("service '{name}' exited during startup"));
+            self.fail_startup(
+                format!("service '{name}' exited during startup"),
+                vec![FailedService::new(&name, protocol::PHASE_RUN)],
+            );
             drain_io(&mut children[idx].io_tasks).await;
             dump_tail(&self.bus, &name, &children[idx].tail);
             shutdown(&self.bus, &mut children, Some(idx)).await;
@@ -1857,7 +1908,9 @@ async fn handle_client(
             // infer one from a closed connection.
             let resp = match state.wait_startup().await {
                 Startup::Ready => protocol::Response::ok(),
-                Startup::Failed(reason) => protocol::Response::err(reason),
+                Startup::Failed(failure) => {
+                    protocol::Response::err(failure.reason).about(failure.services)
+                }
                 Startup::Pending => protocol::Response::err("startup state unknown"),
             };
             let _ = protocol::write_response(&mut wr, &resp).await;
@@ -2801,8 +2854,12 @@ mod tests {
         // verdict below says so more precisely than the error does.
         let result = kernel.run(msg_rx).await;
         stack.state.finish_startup(match &result {
-            Ok(()) => Startup::Failed("supervisor stopped before startup finished".to_string()),
-            Err(err) => Startup::Failed(err.to_string()),
+            Ok(()) => Startup::Failed(
+                "supervisor stopped before startup finished"
+                    .to_string()
+                    .into(),
+            ),
+            Err(err) => Startup::Failed(err.to_string().into()),
         });
         trigger.await.expect("trigger task");
 
@@ -2953,7 +3010,10 @@ mod tests {
 
         assert_eq!(
             ran.startup,
-            Startup::Failed("service 'crasher' exited during startup".to_string()),
+            Startup::Failed(Failure {
+                reason: "service 'crasher' exited during startup".to_string(),
+                services: vec![FailedService::new("crasher", protocol::PHASE_RUN)],
+            }),
         );
         // And `ps` is told, so the row stops claiming it is running.
         assert!(
@@ -2977,13 +3037,17 @@ mod tests {
         .await;
 
         // The reason reaches `arig wait`, which has no other way to learn it.
-        let Startup::Failed(reason) = &ran.startup else {
+        let Startup::Failed(Failure { reason, services }) = &ran.startup else {
             panic!(
                 "a probe that never passes must fail startup, got: {:?}",
                 ran.startup
             );
         };
         assert!(reason.contains("nothing there"), "got: {reason}");
+        assert_eq!(
+            *services,
+            [FailedService::new("api", protocol::PHASE_READY)]
+        );
     }
 
     #[tokio::test]
@@ -3744,10 +3808,11 @@ mod tests {
         )
         .await;
 
-        let Startup::Failed(reason) = ran.startup else {
+        let Startup::Failed(Failure { reason, services }) = ran.startup else {
             panic!("a failed build fails startup");
         };
         assert!(reason.contains("build for 'api' failed"), "got: {reason}");
+        assert_eq!(services, [FailedService::new("api", protocol::PHASE_BUILD)]);
         ran.result.expect_err("a build that fails fails the run");
         let _ = std::fs::remove_dir_all(path.parent().expect("config dir"));
     }
@@ -3772,11 +3837,15 @@ mod tests {
         )
         .await;
 
-        let Startup::Failed(reason) = ran.startup else {
+        let Startup::Failed(Failure { reason, services }) = ran.startup else {
             panic!("a failed build fails startup");
         };
         assert!(reason.contains("build for 'api' failed"), "got: {reason}");
         assert!(reason.contains("build for 'web' failed"), "got: {reason}");
+        assert_eq!(
+            services,
+            ["api", "web"].map(|name| FailedService::new(name, protocol::PHASE_BUILD))
+        );
         ran.result.expect_err("a build that fails fails the run");
         let _ = std::fs::remove_dir_all(path.parent().expect("config dir"));
     }
@@ -3828,10 +3897,11 @@ mod tests {
         )
         .await;
 
-        let Startup::Failed(reason) = ran.startup else {
+        let Startup::Failed(Failure { reason, services }) = ran.startup else {
             panic!("a build stage that never ends fails startup");
         };
         assert!(reason.contains("did not finish within"), "got: {reason}");
+        assert_eq!(services, [FailedService::new("api", protocol::PHASE_BUILD)]);
         ran.result
             .expect_err("a build stage that times out fails the run");
         let _ = std::fs::remove_dir_all(path.parent().expect("config dir"));
