@@ -78,10 +78,26 @@ name = "arig"
 version = "0.9.0"
 dependencies = [
  "anyhow",
+ "arig-core",
+ "clap",
+ "humantime",
+ "libc",
+ "schemars",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "ureq",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "arig-core"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
  "async-trait",
  "bollard",
  "chrono",
- "clap",
  "futures",
  "humantime",
  "humantime-serde",
@@ -90,10 +106,19 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
- "sha2",
  "tokio",
- "ureq",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "arig-test"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arig-core",
+ "humantime",
+ "libc",
+ "tokio",
 ]
 
 [[package]]

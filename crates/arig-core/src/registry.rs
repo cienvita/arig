@@ -10,11 +10,7 @@ use crate::probe::{HostContext, Probe, ReadyCheck};
 use crate::runtime::Runtime;
 use crate::runtime::docker::DockerRuntime;
 use crate::runtime::process::ProcessRuntime;
-use crate::sink::LogSink;
-use crate::sink::console::ConsoleSink;
-use crate::sink::file::FileSink;
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 
 /// The runtime a service runs on when its block does not name one.
@@ -31,23 +27,16 @@ pub struct BoundProbe {
 pub struct Registry {
     runtimes: HashMap<&'static str, Arc<dyn Runtime>>,
     probes: HashMap<&'static str, Arc<dyn Probe>>,
-    /// Not keyed by name: nothing selects a sink, they all see everything.
-    sinks: Vec<Box<dyn LogSink>>,
 }
 
 impl Registry {
-    pub fn with_builtins(bus: &Bus, session_dir: &Path) -> Self {
+    pub fn with_builtins(bus: &Bus) -> Self {
         let mut registry = Self::default();
         registry.register(Arc::new(ProcessRuntime::new(bus.clone())));
         registry.register(Arc::new(DockerRuntime::new(bus.clone())));
         registry.register_probe(Arc::new(TcpProbe));
         registry.register_probe(Arc::new(HttpProbe));
         registry.register_probe(Arc::new(CommandProbe));
-        registry.register_sink(Box::new(ConsoleSink));
-        registry.register_sink(Box::new(FileSink::new(
-            session_dir.to_path_buf(),
-            bus.clone(),
-        )));
         registry
     }
 
@@ -57,16 +46,6 @@ impl Registry {
 
     pub fn register_probe(&mut self, probe: Arc<dyn Probe>) {
         self.probes.insert(probe.name(), probe);
-    }
-
-    pub fn register_sink(&mut self, sink: Box<dyn LogSink>) {
-        self.sinks.push(sink);
-    }
-
-    /// Hand the sinks to the task that will drive them. They are stateful and
-    /// owned by that task, so the registry keeps them only until it starts.
-    pub fn take_sinks(&mut self) -> Vec<Box<dyn LogSink>> {
-        std::mem::take(&mut self.sinks)
     }
 
     pub fn runtime(&self, name: &str) -> anyhow::Result<&Arc<dyn Runtime>> {
@@ -108,9 +87,8 @@ impl Registry {
 mod tests {
     use super::*;
 
-    /// The sinks are never driven here, so the directory is never touched.
     fn builtins() -> Registry {
-        Registry::with_builtins(&Bus::new(1), Path::new("."))
+        Registry::with_builtins(&Bus::new(1))
     }
 
     #[test]

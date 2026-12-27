@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Top-level arig config. Lives at `arig.yaml` by default.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 pub struct ArigConfig {
     /// Directories arig writes to. Defaults under `.arig/var/`.
     #[serde(default)]
@@ -208,6 +208,28 @@ impl ArigConfig {
         Ok(config)
     }
 
+    /// Where a service is reached from the host, as its own block declares it:
+    /// what `${name.host}` and `${name.port}` stand for. `None` for a service
+    /// that is not in the config or declares no address.
+    pub fn address(&self, service: &str) -> Option<crate::refs::Address> {
+        crate::refs::address(self.services.get(service)?)
+    }
+
+    /// Take what is still relative from `workspace`, and run every service
+    /// that does not say where to in it. What is left relative would otherwise
+    /// depend on the current directory, which is the process's and not ours.
+    pub(crate) fn root_at(&mut self, workspace: &Path) {
+        self.dirs.logs = workspace.join(&self.dirs.logs);
+        self.dirs.tmp = workspace.join(&self.dirs.tmp);
+        for service in self.services.values_mut() {
+            let dir = match &service.working_dir {
+                Some(dir) => workspace.join(dir).components().collect(),
+                None => workspace.to_path_buf(),
+            };
+            service.working_dir = Some(dir.to_string_lossy().into_owned());
+        }
+    }
+
     /// `working_dir` is documented as relative to the config file's directory,
     /// which is not necessarily where the supervisor runs: `--file` can name a
     /// config in another directory. Rebase once here so every consumer, the
@@ -282,6 +304,22 @@ mod tests {
             Some(dir.join("inner").to_string_lossy().as_ref()),
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_service_that_names_no_directory_runs_in_the_workspace() {
+        let workspace = std::env::temp_dir();
+        let mut config: ArigConfig = serde_yaml::from_str(
+            "services:\n  a:\n    command: pwd\n  b:\n    command: pwd\n    working_dir: ./inner\n",
+        )
+        .expect("parse");
+
+        config.root_at(&workspace);
+
+        let dir = |name: &str| PathBuf::from(config.services[name].working_dir.clone().unwrap());
+        assert_eq!(dir("a"), workspace);
+        assert_eq!(dir("b"), workspace.join("inner"));
+        assert_eq!(config.dirs.logs, workspace.join(".arig/var/logs"));
     }
 
     #[test]

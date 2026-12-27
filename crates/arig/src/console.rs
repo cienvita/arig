@@ -1,7 +1,7 @@
 //! The terminal: arig's own lines and whatever the services print.
 
-use super::LogSink;
-use crate::event::{Event, Stream};
+use arig_core::event::{Event, Stream};
+use arig_core::sink::LogSink;
 use std::io::Write;
 
 pub struct ConsoleSink;

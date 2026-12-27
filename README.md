@@ -229,6 +229,14 @@ argv rather than a shell line. Containers are removed when the service stops,
 and one left behind by an earlier run is replaced rather than treated as a
 conflict.
 
+## In Rust tests
+
+[`arig-test`](crates/arig-test/README.md) runs a stack for the length of a
+test, without needing the `arig` command:
+
+    let stack = arig_test::Stack::from_file("arig.yaml").up().unwrap();
+    let db = stack.address("db").unwrap();
+
 ## Editor integration
 
 A JSON schema for `arig.yaml` is checked in at `arig.schema.json`. With the
@@ -277,4 +285,21 @@ Dual-licensed under either of MIT or Apache-2.0, at your option.
 
 ## Development
 
-Developed with Anthropic's Claude models, Fable and Opus.
+A cargo workspace of three crates, under `crates/`:
+
+- `arig`: the command, and `arig update`
+- `arig-core`: the config, the supervisor and the client. Its API follows what
+  the other two need and is not stable.
+- `arig-test`: the helper for tests above
+
+`arig` and `arig-test` have versions of their own. `arig` is released by
+pushing a `v*` tag; `arig-test` by pushing an `arig-test-v*` tag, without a
+GitHub release: `arig update` and the installers take the latest release of
+this repository to be the command.
+
+## AI usage
+
+Much of arig was written by AI models, Anthropic's Claude Fable and Claude
+Opus, using Claude Code, under human direction. A person sets the goals, makes
+the decisions and is responsible for the result. It is tested with unit and
+integration tests on Linux, macOS and Windows.

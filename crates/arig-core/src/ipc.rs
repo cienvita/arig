@@ -29,6 +29,25 @@ impl Endpoint {
     }
 }
 
+/// The workspace has a supervisor already.
+#[derive(Debug)]
+pub struct AlreadyRunning {
+    /// Which process it is, where that is known.
+    pub pid: Option<i32>,
+}
+
+impl std::fmt::Display for AlreadyRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another supervisor is already running for this workspace")?;
+        match self.pid {
+            Some(pid) => write!(f, " (pid {pid})"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for AlreadyRunning {}
+
 /// Longest path an AF_UNIX address can hold, NUL terminator included. Linux
 /// allows 108 bytes, macOS and the BSDs 104.
 #[cfg(all(unix, target_os = "linux"))]
@@ -145,10 +164,17 @@ pub fn bind(endpoint: &Endpoint) -> Result<Listener> {
     use tokio::net::windows::named_pipe::ServerOptions;
     // first_pipe_instance(true) makes create() fail if anyone else already owns
     // this name, so two supervisors for the same workspace can't both bind.
-    ServerOptions::new()
+    match ServerOptions::new()
         .first_pipe_instance(true)
         .create(&endpoint.address)
-        .with_context(|| format!("bind named pipe {}", endpoint.address))
+    {
+        Ok(listener) => Ok(listener),
+        // What asking to be the first is refused with when someone is.
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(AlreadyRunning { pid: None }.into())
+        }
+        Err(err) => Err(err).with_context(|| format!("bind named pipe {}", endpoint.address)),
+    }
 }
 
 #[cfg(unix)]
@@ -162,7 +188,7 @@ fn cleanup_stale(endpoint: &Endpoint) -> Result<()> {
         && let Ok(pid) = text.trim().parse::<i32>()
         && pid_alive(pid)
     {
-        anyhow::bail!("another supervisor is already running for this workspace (pid {pid})");
+        return Err(AlreadyRunning { pid: Some(pid) }.into());
     }
     let _ = std::fs::remove_file(sock);
     let _ = std::fs::remove_file(&endpoint.pidfile);
@@ -193,6 +219,40 @@ pub fn cleanup(endpoint: &Endpoint) {
         // Named pipes are released when the server handle drops; nothing to do.
         let _ = endpoint;
     }
+}
+
+/// Wait until the workspace can be bound again, after its listener has been
+/// dropped. Nothing to wait for on unix.
+///
+/// Windows closes a pipe that was waiting for a client only once it has
+/// cancelled the wait, which is some time after the drop. A supervisor
+/// starting in between would be told that this one is still running.
+pub async fn released(endpoint: &Endpoint) {
+    #[cfg(windows)]
+    {
+        const ATTEMPTS: u32 = 200;
+        const INTERVAL: Duration = Duration::from_millis(5);
+
+        for _ in 0..ATTEMPTS {
+            if !pipe_exists(&endpoint.address) {
+                return;
+            }
+            tokio::time::sleep(INTERVAL).await;
+        }
+    }
+    #[cfg(unix)]
+    let _ = endpoint;
+}
+
+/// Looked up in the list of pipes, since opening one to see would connect to
+/// it.
+#[cfg(windows)]
+fn pipe_exists(address: &str) -> bool {
+    const PIPES: &str = r"\\.\pipe\";
+
+    let name = address.strip_prefix(PIPES).unwrap_or(address);
+    std::fs::read_dir(PIPES)
+        .is_ok_and(|mut pipes| pipes.any(|pipe| pipe.is_ok_and(|pipe| pipe.file_name() == name)))
 }
 
 /// Hides per-platform accept idioms: Unix listeners hand out streams forever,
@@ -316,6 +376,25 @@ pub async fn wait_ready(endpoint: &Endpoint, timeout: Duration) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_workspace_can_be_bound_again_once_it_is_released() {
+        let endpoint = Endpoint {
+            address: format!(r"\\.\pipe\arig-test-released-{}", std::process::id()),
+        };
+        for round in 0..200 {
+            let listener = bind(&endpoint).unwrap_or_else(|e| panic!("round {round}: {e:#}"));
+            assert!(pipe_exists(&endpoint.address));
+            let mut acceptor = Acceptor::new(listener, endpoint.address.clone());
+            let accepting = tokio::spawn(async move { acceptor.accept().await.map(drop) });
+            tokio::task::yield_now().await;
+            accepting.abort();
+            let _ = accepting.await;
+
+            released(&endpoint).await;
+        }
+    }
 
     #[test]
     fn endpoint_is_stable_for_same_workspace() {

@@ -64,6 +64,8 @@ impl Runtime for ProcessRuntime {
 
         Ok(SpawnedService {
             handle: Box::new(ProcessChild {
+                #[cfg(unix)]
+                leader: None,
                 name: name.to_string(),
                 child,
                 #[cfg(windows)]
@@ -89,6 +91,11 @@ struct ResolvedShutdown {
 pub struct ProcessChild {
     name: String,
     child: tokio::process::Child,
+    /// The group being stopped, since the child has no id left to go by once
+    /// it has ended. Only set for a stop: long after one, the number may be
+    /// some other group's.
+    #[cfg(unix)]
+    leader: Option<u32>,
     /// The job the service runs in, which is how a kill reaches the whole
     /// tree. `None` if it could not be set up, and the kill then reaches the
     /// shell alone.
@@ -123,7 +130,7 @@ impl RunningService for ProcessChild {
         // A hooked service is stopped by running its hook, which happens in
         // finish_stop; signalling it here would race that.
         if self.hook.is_none() {
-            send_shutdown_signal(&self.child);
+            self.signal();
         }
     }
 
@@ -152,7 +159,7 @@ impl RunningService for ProcessChild {
                     "arig: shutdown hook for '{}' failed to spawn ({e}), signalling",
                     self.name
                 );
-                send_shutdown_signal(&self.child);
+                self.signal();
                 // Use the configured hook timeout, not the default grace
                 // period, since the operator set it expecting the service to
                 // need that long to stop.
@@ -181,7 +188,7 @@ impl RunningService for ProcessChild {
             "arig: {} did not stop after shutdown hook, signalling",
             self.name
         );
-        send_shutdown_signal(&self.child);
+        self.signal();
         self.wait_or_kill(STOP_GRACE).await
     }
 
@@ -189,6 +196,9 @@ impl RunningService for ProcessChild {
         // The command runs under a shell that may have forked rather than
         // exec'd, so killing the pid alone leaves the actual work running as
         // an orphan. The child leads its own process group; kill that.
+        #[cfg(unix)]
+        let pid = self.child.id().or(self.leader);
+        #[cfg(windows)]
         let pid = self.child.id();
         if let Some(pid) = pid {
             kill_process_group(pid);
@@ -208,13 +218,36 @@ impl RunningService for ProcessChild {
 }
 
 impl ProcessChild {
+    fn signal(&mut self) {
+        #[cfg(unix)]
+        {
+            self.leader = self.child.id();
+        }
+        send_shutdown_signal(&self.child);
+    }
+
     /// Wait out `grace` and kill whatever is left. This is where a service
     /// that ignores the shutdown signal ends up, and an ignored disposition is
     /// inherited across fork and exec, so the shell's children are as likely
     /// to still be there as the shell: kill through the same path `kill` takes
     /// rather than reaching for the pid.
     async fn wait_or_kill(&mut self, grace: Duration) -> StopOutcome {
-        match tokio::time::timeout(grace, self.child.wait()).await {
+        let stopped = async {
+            let status = self.child.wait().await;
+            // The shell going is not the service gone. What it launched may
+            // take longer to shut down, or not know that it should: a child
+            // being forked as the signal lands can miss it.
+            #[cfg(unix)]
+            if let Some(pid) = self.leader {
+                unix::group_gone(pid).await;
+            }
+            #[cfg(windows)]
+            if let Some(job) = &self.job {
+                job.gone().await;
+            }
+            status
+        };
+        match tokio::time::timeout(grace, stopped).await {
             Ok(Ok(status)) => StopOutcome::Exited(status.into()),
             _ => {
                 event!(
@@ -421,7 +454,8 @@ mod win {
         CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent, GetConsoleWindow,
     };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JobObjectBasicAccountingInformation, QueryInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
 
@@ -457,6 +491,36 @@ mod win {
                     return Err(err);
                 }
                 Ok(Self(job))
+            }
+        }
+
+        /// Wait until every process in the job has ended. No limit: the caller
+        /// has one.
+        pub async fn gone(&self) {
+            const INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
+            while self.active() > 0 {
+                tokio::time::sleep(INTERVAL).await;
+            }
+        }
+
+        /// How many processes are running in the job. None if it cannot be
+        /// asked, which is no reason to hold up a stop.
+        fn active(&self) -> u32 {
+            // Plain counters, for which all zeroes is a value.
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+            let answered = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicAccountingInformation,
+                    (&raw mut info).cast(),
+                    size_of_val(&info) as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            match answered {
+                0 => 0,
+                _ => info.ActiveProcesses,
             }
         }
 
@@ -536,6 +600,45 @@ mod unix {
         unsafe {
             libc::kill(-(pid as i32), libc::SIGKILL);
         }
+    }
+
+    /// Wait until every process in a group has ended. No limit: the caller has
+    /// one.
+    pub async fn group_gone(pid: u32) {
+        const INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
+        while group_alive(pid as i32) {
+            tokio::time::sleep(INTERVAL).await;
+        }
+    }
+
+    fn group_alive(group: i32) -> bool {
+        if unsafe { libc::kill(-group, 0) } != 0 {
+            return false;
+        }
+        // A process that has ended stays in its group until it is reaped, and
+        // in a container whose init does not do that, for good.
+        #[cfg(target_os = "linux")]
+        if let Ok(processes) = std::fs::read_dir("/proc") {
+            return processes.flatten().any(|process| {
+                std::fs::read_to_string(process.path().join("stat"))
+                    .is_ok_and(|stat| runs_in(&stat, group))
+            });
+        }
+        true
+    }
+
+    /// Whether a line of `/proc/<pid>/stat` is a process of this group that
+    /// has not ended. The name in it is free text, in parentheses.
+    #[cfg(target_os = "linux")]
+    pub fn runs_in(stat: &str, group: i32) -> bool {
+        let Some((_, rest)) = stat.rsplit_once(") ") else {
+            return false;
+        };
+        let mut fields = rest.split(' ');
+        let ended = matches!(fields.next(), Some("Z" | "X"));
+        let in_group = fields.nth(1).and_then(|field| field.parse().ok()) == Some(group);
+        in_group && !ended
     }
 
     /// Keep killing a process group until nothing is left in it. One signal
@@ -683,6 +786,54 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    async fn stop(command: &str) -> (StopOutcome, Duration, bool) {
+        use tokio::io::AsyncBufReadExt;
+
+        let mut spawned = ProcessRuntime::new(Bus::new(1))
+            .spawn("api", &svc(command, ServiceType::Service))
+            .await
+            .expect("spawn");
+        let mut lines =
+            tokio::io::BufReader::new(spawned.stdout.take().expect("stdout is piped")).lines();
+        lines.next_line().await.expect("read").expect("a line");
+
+        let asked = std::time::Instant::now();
+        spawned.handle.begin_stop();
+        let outcome = spawned.handle.finish_stop().await;
+        (outcome, asked.elapsed(), forks_gone(lines).await)
+    }
+
+    /// The shell dies of the signal at once here. A stop that took that for
+    /// the end of it would leave the rest running.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fork_that_outlives_its_shell_is_stopped_too() {
+        let (outcome, _, gone) =
+            stop("(trap '' TERM; echo up; while :; do sleep 0.1; done) & wait").await;
+
+        assert!(matches!(outcome, StopOutcome::Killed));
+        assert!(gone, "the fork outlived the stop");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_waits_for_what_is_still_shutting_down_after_its_shell() {
+        let (outcome, took, _) =
+            stop("(trap 'sleep 1; exit' TERM; echo up; while :; do sleep 0.1; done) & wait").await;
+
+        assert!(matches!(outcome, StopOutcome::Exited(_)));
+        assert!(took >= Duration::from_secs(1), "took {took:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_ended_does_not_count_as_running() {
+        assert!(unix::runs_in("7 (a) b) S 1 42 42 0", 42));
+        assert!(!unix::runs_in("7 (a) b) Z 1 42 42 0", 42));
+        assert!(!unix::runs_in("7 (a) b) S 1 41 42 0", 42));
+    }
+
     /// The shell is what the runtime spawned, and the program it launched is
     /// what has to go. That program holds the service's stderr for as long as
     /// it lives, so the pipe ending is the evidence that it did not.
@@ -708,6 +859,50 @@ mod tests {
         let ended =
             tokio::time::timeout(Duration::from_secs(10), stderr.read_to_end(&mut rest)).await;
         assert!(ended.is_ok(), "what the shell launched outlived the kill");
+    }
+
+    /// `start /b` leaves the program running and lets the shell exit, and ping
+    /// carries on after a ctrl-break.
+    #[cfg(windows)]
+    async fn stop_what_the_shell_left(pings: u32) -> (StopOutcome, Duration, bool) {
+        use tokio::io::AsyncReadExt;
+
+        let command = format!("start /b ping -n {pings} 127.0.0.1 > NUL");
+        let mut spawned = ProcessRuntime::new(Bus::new(1))
+            .spawn("api", &svc(&command, ServiceType::Service))
+            .await
+            .expect("spawn");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let asked = std::time::Instant::now();
+        spawned.handle.begin_stop();
+        let outcome = spawned.handle.finish_stop().await;
+        let took = asked.elapsed();
+
+        // Held by ping for as long as it runs.
+        let mut stderr = spawned.stderr.take().expect("stderr is piped");
+        let mut rest = Vec::new();
+        let ended = tokio::time::timeout(Duration::from_secs(1), stderr.read_to_end(&mut rest));
+        (outcome, took, ended.await.is_ok())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_program_that_outlives_its_shell_is_stopped_too() {
+        let (outcome, _, gone) = stop_what_the_shell_left(60).await;
+
+        assert!(matches!(outcome, StopOutcome::Killed));
+        assert!(gone, "the program outlived the stop");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_stop_waits_for_a_program_that_is_still_finishing() {
+        let (outcome, took, gone) = stop_what_the_shell_left(4).await;
+
+        assert!(matches!(outcome, StopOutcome::Exited(_)));
+        assert!(took >= Duration::from_secs(1), "took {took:?}");
+        assert!(gone, "the program outlived the stop");
     }
 
     #[tokio::test]

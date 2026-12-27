@@ -1,7 +1,7 @@
-use crate::event::{Bus, Event};
+use crate::event::{Bus, Cursor, Event};
 use crate::protocol::{self, FailedService, Readiness, ServiceSnapshot};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
 
@@ -24,6 +24,14 @@ pub struct Failure {
     /// down to any one of them.
     pub services: Vec<FailedService>,
 }
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for Failure {}
 
 impl From<String> for Failure {
     fn from(reason: String) -> Self {
@@ -84,6 +92,10 @@ impl Desired {
     }
 }
 
+/// How long a look at the rows waits for them to catch up. Only a flood of
+/// output takes any time at all, and a slightly stale answer beats none.
+const CATCH_UP_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// One tracked service. `arig ps` renders this, but the row holds a little
 /// more than the wire carries: uptime is an instant here and seconds there.
 struct Row {
@@ -109,6 +121,8 @@ struct Row {
 #[derive(Clone)]
 pub struct StateTracker {
     services: Arc<Mutex<Vec<Row>>>,
+    /// How far into the event stream the rows are.
+    applied: Cursor,
     /// Settles once the kernel knows how startup ended. Set by the kernel
     /// rather than derived from the bus: a waiter must not be answered before
     /// the exits that decide the verdict have been applied, and events reach
@@ -126,6 +140,7 @@ impl Default for StateTracker {
     fn default() -> Self {
         Self {
             services: Arc::default(),
+            applied: Cursor::default(),
             startup: Arc::new(watch::channel(Startup::Pending).0),
             built: Arc::new(watch::channel(false).0),
         }
@@ -133,6 +148,14 @@ impl Default for StateTracker {
 }
 
 impl StateTracker {
+    /// The rows with everything emitted so far in them. Events are applied on
+    /// a task of their own, so without this someone told that a service has
+    /// stopped could look and find it still stopping.
+    pub async fn current(&self, bus: &Bus) -> Vec<ServiceSnapshot> {
+        bus.drain(&self.applied, CATCH_UP_TIMEOUT).await;
+        self.snapshot()
+    }
+
     pub fn snapshot(&self) -> Vec<ServiceSnapshot> {
         self.services
             .lock()
@@ -184,7 +207,7 @@ impl StateTracker {
     /// failure if that verdict lands first: a broken build fails startup
     /// without ever finishing the stage, and so does anything before it.
     /// Returns immediately for a caller that arrives after the fact.
-    pub async fn wait_built(&self) -> Result<(), String> {
+    pub async fn wait_built(&self) -> Result<(), Failure> {
         let mut built = self.built.subscribe();
         let mut startup = self.startup.subscribe();
         loop {
@@ -196,17 +219,17 @@ impl StateTracker {
                 // Ready without `built` cannot happen today, but a Ready
                 // stack has self-evidently finished building.
                 Startup::Ready => return Ok(()),
-                Startup::Failed(failure) => return Err(failure.reason.clone()),
+                Startup::Failed(failure) => return Err(failure.clone()),
             }
             tokio::select! {
                 changed = built.changed() => {
                     if changed.is_err() {
-                        return Err("supervisor stopped".to_string());
+                        return Err("supervisor stopped".to_string().into());
                     }
                 }
                 changed = startup.changed() => {
                     if changed.is_err() {
-                        return Err("supervisor stopped".to_string());
+                        return Err("supervisor stopped".to_string().into());
                     }
                 }
             }
@@ -384,12 +407,15 @@ pub fn spawn(bus: &Bus) -> StateTracker {
     tokio::spawn(async move {
         loop {
             match rx.recv().await {
-                Ok(event) => sink.apply(&event),
+                Ok(event) => {
+                    sink.apply(&event);
+                    sink.applied.advance(1);
+                }
                 // Missed events cannot be recovered, so `ps` may show a stale
                 // row until the next event for that service arrives. Applying
                 // an event is cheap enough that this needs a log flood to
                 // happen at all.
-                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Lagged(n)) => sink.applied.advance(n),
                 Err(RecvError::Closed) => break,
             }
         }
@@ -452,6 +478,18 @@ mod tests {
             name: "db".to_string(),
         });
         assert_eq!(tracker.snapshot()[0].ready, Readiness::Ready);
+    }
+
+    #[tokio::test]
+    async fn a_look_at_the_rows_sees_everything_emitted_before_it() {
+        let bus = Bus::new(1024);
+        let tracker = super::spawn(&bus);
+
+        for wave in 0..500 {
+            bus.emit(started(&format!("s{wave}"), wave, ServiceKind::Service, 1));
+        }
+
+        assert_eq!(tracker.current(&bus).await.len(), 500);
     }
 
     #[tokio::test]
@@ -563,7 +601,7 @@ mod tests {
         tracker.finish_startup(Startup::Failed("build for 'api' failed".to_string().into()));
         assert_eq!(
             waiter.await.expect("waiter task"),
-            Err("build for 'api' failed".to_string())
+            Err("build for 'api' failed".to_string().into())
         );
     }
 

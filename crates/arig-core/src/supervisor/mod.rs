@@ -1,29 +1,25 @@
 mod logs;
 mod msg;
-mod platform;
 
 use crate::config::{ArigConfig, RestartPolicy, ServiceConfig, ServiceType};
 use crate::dag;
-use crate::event::{Bus, Event, ServiceKind, event};
+use crate::event::{Bus, Cursor, Event, ServiceKind, event};
 use crate::ipc;
 use crate::probe::{HostContext, ReadyCheck};
-use crate::protocol::{self, FailedService};
+use crate::protocol::{self, FailedService, ServiceSnapshot};
 use crate::registry::{BoundProbe, Registry};
 use crate::runtime::{Exit, RunningService, StopOutcome};
-use crate::sink;
-use crate::state::{self, Failure, Startup, StateTracker};
+use crate::sink::{self, LogSink};
+pub use crate::state::Failure;
+use crate::state::{self, Startup, StateTracker};
 use anyhow::Context;
 use futures::future::select_all;
 use logs::{LastOutput, LogTail};
 use msg::{KernelMsg, LifecycleReq, Phase, Seq};
 use std::collections::{HashMap, VecDeque};
-use std::fs::OpenOptions;
-use std::future::Future;
-use std::path::Path;
-use std::process::Stdio;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::signal;
 use tokio::sync::{mpsc, oneshot};
 
 const IO_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -193,7 +189,9 @@ struct Kernel {
     /// Where that config was read from, so a start can read it again and pick
     /// up an edit. `None` leaves every start on the definition the stack came
     /// up with, which is what the tests run on.
-    config_path: Option<std::path::PathBuf>,
+    config_path: Option<PathBuf>,
+    /// What relative paths in a config read again are taken from.
+    workspace: PathBuf,
     bus: Bus,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     /// The other end of that watch. The kernel sets it itself when a service
@@ -203,9 +201,8 @@ struct Kernel {
     registry: Registry,
     /// Where the startup verdict is recorded for `arig wait` to read.
     state: StateTracker,
-    /// Whether this supervisor was spawned by `up --detach`. Only affects what
-    /// it tells the reader to do to stop it: there is no tty to ctrl-c.
-    detached: bool,
+    /// What to tell a reader about how to stop the stack.
+    stop_hint: Option<String>,
     /// Whether to skip the build stage and start the services as they are.
     no_build: bool,
     /// Ceiling on the build stage as a whole. A service's own `timeout:`
@@ -221,141 +218,316 @@ struct Kernel {
     msg_tx: mpsc::UnboundedSender<KernelMsg>,
 }
 
-/// What `up` was asked for, beyond the config itself.
-pub struct UpOptions {
-    /// Whether this supervisor was spawned by `up --detach`.
-    pub detached: bool,
-    /// Skip the build stage.
-    pub no_build: bool,
+/// How to run a stack, beyond the config itself.
+pub struct Options {
+    /// The directory the stack belongs to: what relative paths are taken
+    /// from, and what a client finds the supervisor by. A workspace has one
+    /// supervisor at a time.
+    pub workspace: PathBuf,
+    /// Where the config was read from, taken from the workspace if relative.
+    /// A service that is started again is read from it again. `None` runs the
+    /// stack on the config as given.
+    pub config_path: Option<PathBuf>,
+    /// What to show events to, besides the log files, which are always
+    /// written.
+    pub sinks: Vec<Box<dyn LogSink>>,
+    /// What to tell a reader once the stack is up about how to stop it.
+    pub stop_hint: Option<String>,
+    /// Run the `build:` commands first.
+    pub build: bool,
     /// Ceiling on the build stage as a whole.
     pub build_timeout: Duration,
 }
 
-/// Asks `up --detach` to hold until the stack is ready.
-pub struct WaitReady {
-    /// When to give up. `None` leaves it to the limits in the config.
-    pub timeout: Option<Duration>,
+impl Options {
+    pub fn new(workspace: impl Into<PathBuf>) -> Self {
+        Self {
+            workspace: workspace.into(),
+            config_path: None,
+            sinks: Vec::new(),
+            stop_hint: None,
+            build: true,
+            build_timeout: Duration::from_secs(10 * 60),
+        }
+    }
 }
 
-pub async fn up(
-    config: ArigConfig,
-    config_path: Option<std::path::PathBuf>,
-    opts: UpOptions,
-) -> anyhow::Result<()> {
-    #[cfg(windows)]
-    platform::win::kill_children_on_exit()?;
+/// A stack being run by this process.
+///
+/// Nothing here touches what belongs to the process as a whole: signals, the
+/// current directory and the terminal are the caller's. In particular a
+/// process that is killed takes no stack with it, so whoever starts one
+/// decides which signals should end it, through a [`ShutdownHandle`].
+///
+/// Dropping this asks the stack to stop without waiting for it.
+pub struct Supervisor {
+    shutdown: ShutdownHandle,
+    state: StateTracker,
+    msg_tx: mpsc::UnboundedSender<KernelMsg>,
+    written: Cursor,
+    session_dir: PathBuf,
+    /// `None` once `wait` has it.
+    running: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+}
 
-    let bus = Bus::new(crate::event::CAPACITY);
+/// Stops a stack from somewhere that does not have the [`Supervisor`], a
+/// signal handler for one.
+#[derive(Clone)]
+pub struct ShutdownHandle {
+    bus: Bus,
+    tx: tokio::sync::watch::Sender<bool>,
+    /// Closes when the supervisor is done.
+    finished: tokio::sync::watch::Receiver<()>,
+}
 
-    // Install the ctrl-c handler eagerly. tokio::signal::ctrl_c registers its
-    // OS handler on first poll, so deferring it until the post-wave select
-    // means a ctrl-c during spawn / probe / oneshot waits hits the Windows
-    // default handler and kills us with STATUS_CONTROL_C_EXIT before we can
-    // run shutdown(). Broadcasting via watch lets every blocking await race
-    // against shutdown without re-arming a fresh signal future each time
-    // (which would lose any signal that fired between selects).
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    {
-        let tx = shutdown_tx.clone();
-        let bus = bus.clone();
-        let asked_to_stop = stop_signal()?;
-        tokio::spawn(async move {
-            asked_to_stop.await;
-            bus.emit(Event::ShutdownRequested);
-            let _ = tx.send(true);
-        });
+impl ShutdownHandle {
+    /// Ask the stack to stop. Returns at once; asking twice is harmless.
+    pub fn shutdown(&self) {
+        // Nobody is left to hear of it once the stack is gone.
+        if self.finished.has_changed().is_ok() {
+            self.bus.emit(Event::ShutdownRequested);
+            let _ = self.tx.send(true);
+        }
     }
 
-    let session_dir = sink::file::create_session_dir(&config.dirs.logs)?;
-    let mut registry = Registry::with_builtins(&bus, &session_dir);
-    // Attach the sinks before the first line is emitted; anything emitted
-    // earlier is gone by the time they subscribe.
-    let sinks = sink::spawn(&bus, registry.take_sinks());
-    let state = state::spawn(&bus);
-    event!(bus, "arig: logs at {}", session_dir.display());
-
-    let workspace = std::env::current_dir().context("read current dir")?;
-    let endpoint = ipc::Endpoint::for_workspace(&workspace)?;
-    let listener = ipc::bind(&endpoint)?;
-    let _ipc_cleanup = IpcCleanup(endpoint.clone());
-    let acceptor = ipc::Acceptor::new(listener, endpoint.address.clone());
-    let (msg_tx, msg_rx) = mpsc::unbounded_channel();
-    // Absolute, since whoever asks may not be where `up` was run.
-    let started_from = config_path
-        .as_deref()
-        .map(|path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
-        .map(|path| path.display().to_string());
-    let (answering_tx, mut answering) = mpsc::channel::<()>(1);
-    let _ipc_task = tokio::spawn(ipc_accept_loop(
-        acceptor,
-        state.clone(),
-        shutdown_tx.clone(),
-        bus.clone(),
-        msg_tx.clone(),
-        answering_tx.downgrade(),
-        started_from,
-    ));
-    event!(bus, "arig: ipc bound at {}", endpoint.address);
-
-    let kernel = Kernel {
-        config,
-        config_path,
-        bus: bus.clone(),
-        shutdown_rx,
-        shutdown_tx: shutdown_tx.clone(),
-        registry,
-        state: state.clone(),
-        detached: opts.detached,
-        no_build: opts.no_build,
-        build_timeout: opts.build_timeout,
-        msg_tx,
-    };
-    let result = kernel.run(msg_rx).await;
-
-    // Whatever happened, anything blocked in `arig wait` needs an answer
-    // rather than the closed connection it would get when we exit. A startup
-    // that already settled keeps its verdict.
-    state.finish_startup(match &result {
-        Ok(()) => Startup::Failed(
-            "supervisor stopped before startup finished"
-                .to_string()
-                .into(),
-        ),
-        Err(err) => Startup::Failed(err.to_string().into()),
-    });
-
-    // The answer is written by the client's own task, which exiting would cut
-    // off. Each holds a sender, so this ends when the last has written its
-    // answer. The loop goes on accepting meanwhile: `arig down` takes the
-    // socket closing to mean this process is done with it.
-    drop(answering_tx);
-    let _ = tokio::time::timeout(IO_DRAIN_TIMEOUT, answering.recv()).await;
-
-    // The sinks run in a task of their own, so give them a moment to write the
-    // lines emitted just before we return.
-    bus.drain(&sinks, IO_DRAIN_TIMEOUT).await;
-    result
+    /// Wait until the stack has stopped, for whatever reason.
+    pub async fn finished(&self) {
+        let mut finished = self.finished.clone();
+        while finished.changed().await.is_ok() {}
+    }
 }
 
-/// Resolves on the first signal asking the supervisor to stop: ctrl-c, and on
-/// unix SIGTERM, which is what `timeout`, a CI runner cancelling a job and a
-/// service manager all send. Left unhandled it ends the supervisor outright
-/// and leaves everything it started running.
-///
-/// The SIGTERM handler is installed before this returns, not on first poll.
-fn stop_signal() -> anyhow::Result<impl Future<Output = ()> + Send> {
-    #[cfg(unix)]
-    let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())
-        .context("install SIGTERM handler")?;
-    Ok(async move {
-        #[cfg(unix)]
-        tokio::select! {
-            _ = signal::ctrl_c() => {}
-            _ = terminate.recv() => {}
+impl Supervisor {
+    /// Start running a stack. Returns once the workspace is claimed, with the
+    /// builds and the services still to come: see [`built`](Self::built) and
+    /// [`ready`](Self::ready). Fails with [`ipc::AlreadyRunning`] if the
+    /// workspace has a supervisor.
+    ///
+    /// Has to be called from within a tokio runtime, which has to live for as
+    /// long as the stack.
+    pub fn start(mut config: ArigConfig, options: Options) -> anyhow::Result<Self> {
+        let Options {
+            workspace,
+            config_path,
+            mut sinks,
+            stop_hint,
+            build,
+            build_timeout,
+        } = options;
+        let workspace = std::path::absolute(&workspace)
+            .with_context(|| format!("resolve {}", workspace.display()))?;
+        config.root_at(&workspace);
+        let config_path = config_path.map(|path| workspace.join(path));
+
+        // Claim the workspace before writing anything into it: a session
+        // directory left by a refusal would be the newest, and the one
+        // `arig logs` reads.
+        let endpoint = ipc::Endpoint::for_workspace(&workspace)?;
+        let listener = ipc::bind(&endpoint)?;
+        let ipc_cleanup = IpcCleanup(endpoint.clone());
+
+        let bus = Bus::new(crate::event::CAPACITY);
+        let session_dir = sink::file::create_session_dir(&config.dirs.logs)?;
+        let registry = Registry::with_builtins(&bus);
+        // Attach the sinks before the first line is emitted; anything emitted
+        // earlier is gone by the time they subscribe.
+        sinks.push(Box::new(sink::file::FileSink::new(
+            session_dir.clone(),
+            bus.clone(),
+        )));
+        let (written, writing) = sink::spawn(&bus, sinks);
+        let state = state::spawn(&bus);
+        event!(
+            bus,
+            "arig: logs at {}",
+            session_dir
+                .strip_prefix(&workspace)
+                .unwrap_or(&session_dir)
+                .display()
+        );
+
+        let acceptor = ipc::Acceptor::new(listener, endpoint.address.clone());
+        let (msg_tx, msg_rx) = mpsc::unbounded_channel();
+        // Broadcast via a watch, so every await in the kernel can race
+        // against shutdown without losing a request that came between two.
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (answering_tx, mut answering) = mpsc::channel::<()>(1);
+        let accepting = tokio::spawn(ipc_accept_loop(
+            acceptor,
+            state.clone(),
+            shutdown_tx.clone(),
+            bus.clone(),
+            msg_tx.clone(),
+            answering_tx.downgrade(),
+            config_path.as_ref().map(|path| path.display().to_string()),
+        ));
+        event!(bus, "arig: ipc bound at {}", endpoint.address);
+
+        let kernel = Kernel {
+            config,
+            config_path,
+            workspace,
+            bus: bus.clone(),
+            shutdown_rx,
+            shutdown_tx: shutdown_tx.clone(),
+            registry,
+            state: state.clone(),
+            stop_hint,
+            no_build: !build,
+            build_timeout,
+            msg_tx: msg_tx.clone(),
+        };
+        let (finished_tx, finished) = tokio::sync::watch::channel(());
+        let running = tokio::spawn({
+            let (bus, state, written) = (bus.clone(), state.clone(), written.clone());
+            async move {
+                // Dropped last, once the workspace is free again.
+                let _finished = finished_tx;
+                let result = kernel.run(msg_rx).await;
+
+                // Whatever happened, anything blocked in `arig wait` needs an
+                // answer rather than the closed connection it would get when
+                // we are done. A startup that already settled keeps its
+                // verdict.
+                state.finish_startup(match &result {
+                    Ok(()) => Startup::Failed(
+                        "supervisor stopped before startup finished"
+                            .to_string()
+                            .into(),
+                    ),
+                    Err(err) => Startup::Failed(err.to_string().into()),
+                });
+
+                // The answer is written by the client's own task, which the
+                // process exiting would cut off. Each holds a sender, so this
+                // ends when the last has written its answer. The loop goes on
+                // accepting meanwhile: `arig down` takes the socket closing to
+                // mean this supervisor is done with it.
+                drop(answering_tx);
+                let _ = tokio::time::timeout(IO_DRAIN_TIMEOUT, answering.recv()).await;
+
+                // The sinks run in a task of their own, so give them a moment
+                // to write the lines emitted just before we return.
+                bus.drain(&written, IO_DRAIN_TIMEOUT).await;
+                writing.abort();
+                // The process may live on, and must not go on answering for a
+                // stack that is gone. Awaited so the listener is closed.
+                accepting.abort();
+                let _ = accepting.await;
+                drop(ipc_cleanup);
+                ipc::released(&endpoint).await;
+                result
+            }
+        });
+
+        Ok(Self {
+            shutdown: ShutdownHandle {
+                bus,
+                tx: shutdown_tx,
+                finished,
+            },
+            state,
+            msg_tx,
+            written,
+            session_dir,
+            running: Some(running),
+        })
+    }
+
+    /// Wait until the build stage is over, or startup has failed.
+    pub async fn built(&self) -> Result<(), Failure> {
+        self.state.wait_built().await
+    }
+
+    /// Wait until every service has started and every probe has passed.
+    pub async fn ready(&self) -> Result<(), Failure> {
+        match self.state.wait_startup().await {
+            Startup::Ready => Ok(()),
+            Startup::Failed(failure) => Err(failure),
+            Startup::Pending => Err("startup state unknown".to_string().into()),
         }
-        #[cfg(not(unix))]
-        let _ = signal::ctrl_c().await;
-    })
+    }
+
+    /// What a stack that is not ready yet is waiting for, as far as is known.
+    pub async fn pending(&self) -> Vec<FailedService> {
+        crate::client::still_pending(&self.services().await)
+    }
+
+    /// Wait until the stack has stopped. An error is a stack that failed: one
+    /// that did not come up, or had a service exit on it.
+    pub async fn wait(mut self) -> anyhow::Result<()> {
+        match self.running.take() {
+            Some(running) => running.await.context("the supervisor panicked")?,
+            None => Ok(()),
+        }
+    }
+
+    pub fn shutdown_handle(&self) -> ShutdownHandle {
+        self.shutdown.clone()
+    }
+
+    /// The rows of `arig ps`.
+    pub async fn services(&self) -> Vec<ServiceSnapshot> {
+        self.state.current(&self.shutdown.bus).await
+    }
+
+    /// What a service has written so far, or with `None` what arig itself has.
+    /// Empty for one that has not started.
+    pub async fn log(&self, service: Option<&str>) -> std::io::Result<String> {
+        self.shutdown
+            .bus
+            .drain(&self.written, IO_DRAIN_TIMEOUT)
+            .await;
+        let name = service.unwrap_or(sink::file::SESSION_LOG);
+        match std::fs::read(self.session_dir.join(format!("{name}.log"))) {
+            Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Stop one service and leave the rest running.
+    pub async fn stop_service(&self, service: &str) -> anyhow::Result<()> {
+        let service = service.to_string();
+        self.command(LifecycleReq::Stop { service }).await
+    }
+
+    /// Start one service that is not running, and wait until it is ready.
+    pub async fn start_service(&self, service: &str) -> anyhow::Result<()> {
+        self.command(LifecycleReq::Start {
+            service: service.to_string(),
+            no_wait: false,
+        })
+        .await
+    }
+
+    /// Stop and start one service, and wait until it is ready.
+    pub async fn restart_service(&self, service: &str) -> anyhow::Result<()> {
+        self.command(LifecycleReq::Restart {
+            service: service.to_string(),
+            build: false,
+            no_wait: false,
+        })
+        .await
+    }
+
+    /// Run a oneshot again, to its end.
+    pub async fn run_oneshot(&self, service: &str) -> anyhow::Result<()> {
+        let service = service.to_string();
+        self.command(LifecycleReq::Run { service }).await
+    }
+
+    async fn command(&self, req: LifecycleReq) -> anyhow::Result<()> {
+        command(&self.state, &self.msg_tx, req)
+            .await
+            .map_err(anyhow::Error::msg)
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        self.shutdown.shutdown();
+    }
 }
 
 impl Kernel {
@@ -767,7 +939,8 @@ impl Kernel {
                         err.to_string(),
                         vec![FailedService::new(&name, protocol::PHASE_READY)],
                     );
-                    if let Some(idx) = children.iter().position(|c| c.name == name) {
+                    let failed = children.iter().position(|c| c.name == name);
+                    if let Some(idx) = failed {
                         drain_io(&mut children[idx].io_tasks).await;
                         let n = children[idx].name.clone();
                         dump_tail(&self.bus, &n, &children[idx].tail);
@@ -806,15 +979,12 @@ impl Kernel {
 
         event!(
             self.bus,
-            "arig: {} service(s) running. {}",
+            "arig: {} service(s) running.{}",
             children.len(),
-            // Detached, ctrl-c reaches nothing: the supervisor called setsid
-            // and has no controlling terminal.
-            if self.detached {
-                "Run `arig down` to stop."
-            } else {
-                "Press Ctrl+C to stop."
-            }
+            self.stop_hint
+                .as_ref()
+                .map(|hint| format!(" {hint}"))
+                .unwrap_or_default()
         );
 
         let mut steady = Steady {
@@ -1294,6 +1464,7 @@ impl Kernel {
 
         let mut config = ArigConfig::load(path)
             .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+        config.root_at(&self.workspace);
         let Some(fresh) = config.services.get(name) else {
             return Err(format!(
                 "service '{name}' is not in the config anymore; bounce the stack to apply structural changes"
@@ -1651,205 +1822,6 @@ enum Action {
     Exited(usize, anyhow::Result<Exit>),
 }
 
-/// Spawn the current binary as a detached `__supervise` process, wait until it
-/// has built, or with `wait` until it is ready, then return. The caller process
-/// exits normally.
-pub async fn detach_and_exit(
-    config_file: &Path,
-    opts: &UpOptions,
-    wait: Option<WaitReady>,
-) -> anyhow::Result<()> {
-    let waiting = wait.is_some();
-    // Pass cwd as-is to the child; Endpoint::for_workspace canonicalizes
-    // internally for the hash. Canonicalizing here would yield `\\?\` paths on
-    // Windows, which CMD.EXE refuses as a working directory for service
-    // commands.
-    let workspace = std::env::current_dir().context("read current dir")?;
-    let endpoint = ipc::Endpoint::for_workspace(&workspace)?;
-
-    if ipc::probe(&endpoint).await {
-        anyhow::bail!(
-            "a supervisor is already running for this workspace at {}",
-            endpoint.address
-        );
-    }
-
-    let exe = std::env::current_exe().context("locate current exe")?;
-    let var_dir = workspace.join(".arig/var");
-    std::fs::create_dir_all(&var_dir).with_context(|| format!("create {}", var_dir.display()))?;
-    let log_path = var_dir.join("supervisor.log");
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .with_context(|| format!("open {}", log_path.display()))?;
-
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.arg("--file").arg(config_file);
-    cmd.arg("__supervise").arg("--workspace").arg(&workspace);
-    if opts.no_build {
-        cmd.arg("--no-build");
-    }
-    cmd.arg("--build-timeout")
-        .arg(humantime::format_duration(opts.build_timeout).to_string());
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::from(log.try_clone()?));
-    cmd.stderr(Stdio::from(log));
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            cmd.pre_exec(|| {
-                // New session detaches us from the spawning shell's controlling
-                // tty, so closing the terminal doesn't SIGHUP the supervisor.
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
-
-    let mut child = platform::spawn_detached(&mut cmd)?;
-    let pid = child.id();
-    eprintln!("arig: spawned supervisor (pid {pid})");
-
-    // Watch the child alongside the socket. A supervisor that dies before it
-    // binds — bad config, endpoint in use — never answers, and waiting the
-    // full ten seconds to report that it never bound describes neither what
-    // happened nor where to look.
-    let started = async {
-        let bound = ipc::wait_ready(&endpoint, Duration::from_secs(10));
-        if watch_child(&mut child, bound).await?.is_none() {
-            return Ok(Progress::Finished);
-        }
-        eprintln!("arig: supervisor ready at {}", endpoint.address);
-
-        // Hold for the build stage before returning: this terminal is the only
-        // one that asked for the stack, so a broken build is its to hear, and
-        // `arig wait` should be about readiness rather than the only place a
-        // build failure surfaces. The supervisor's own `--build-timeout` bounds
-        // the stage, so the ceiling here is that plus slack for the answer to
-        // arrive; the child watch catches a supervisor that stops answering
-        // altogether, closed connection included, and names the exit instead.
-        let ceiling = opts.build_timeout + Duration::from_secs(10);
-        let built = ask(&mut child, &endpoint, protocol::Request::WaitBuilt);
-        let progress = tokio::time::timeout(ceiling, built)
-            .await
-            .map_err(|_| anyhow::anyhow!("no answer on the build stage within {ceiling:?}"))??;
-
-        let (Progress::Settled, Some(wait)) = (&progress, wait) else {
-            return Ok(progress);
-        };
-        // Probes, and oneshots with a `timeout:`, are bounded by the
-        // supervisor, which answers when one runs out. A limit made up here
-        // could only cut short something the config allows.
-        let ready = ask(&mut child, &endpoint, protocol::Request::Wait);
-        match wait.timeout {
-            None => ready.await,
-            Some(limit) => tokio::time::timeout(limit, ready).await.map_err(|_| {
-                anyhow::anyhow!(
-                    "services were not ready within {}; the stack is still up",
-                    humantime::format_duration(limit)
-                )
-            })?,
-        }
-    };
-    let progress: anyhow::Result<Progress> = started.await;
-    match progress {
-        Ok(progress) => {
-            eprintln!("arig: log at {}", log_path.display());
-            match progress {
-                Progress::Finished => eprintln!("arig: all tasks completed"),
-                Progress::Settled if waiting => eprintln!("arig: ready"),
-                Progress::Settled => {}
-            }
-            Ok(())
-        }
-        Err(e) => {
-            anyhow::bail!("{e}. check {} for details", log_path.display());
-        }
-    }
-}
-
-/// How far a detached stack has got.
-enum Progress {
-    /// The stage asked about is over and the supervisor is still there.
-    Settled,
-    /// The supervisor exited successfully, which it does by itself once a
-    /// stack of nothing but oneshots has run.
-    Finished,
-}
-
-/// Ask a supervisor we spawned to say when a stage is over.
-async fn ask(
-    child: &mut std::process::Child,
-    endpoint: &ipc::Endpoint,
-    req: protocol::Request,
-) -> anyhow::Result<Progress> {
-    let exchange = async {
-        let stream = ipc::connect(endpoint).await.context("connect")?;
-        protocol::exchange(stream, &req).await
-    };
-    match watch_child(child, exchange).await? {
-        None => Ok(Progress::Finished),
-        Some(resp) if resp.ok => Ok(Progress::Settled),
-        Some(resp) => Err(anyhow::anyhow!(
-            "{}",
-            resp.error.unwrap_or_else(|| "unknown".into())
-        )),
-    }
-}
-
-/// How often to check on a supervisor we are waiting for an answer from.
-const CHILD_POLL: Duration = Duration::from_millis(50);
-
-/// Run `fut` to completion unless the supervisor exits first, in which case
-/// its exit status is the answer: a child that died will never answer, and
-/// "no answer" says neither what happened nor where to look. `None` is an
-/// exit that was a success.
-async fn watch_child<T>(
-    child: &mut std::process::Child,
-    fut: impl Future<Output = anyhow::Result<T>>,
-) -> anyhow::Result<Option<T>> {
-    tokio::pin!(fut);
-    let status = loop {
-        tokio::select! {
-            result = &mut fut => match result {
-                Ok(answer) => return Ok(Some(answer)),
-                // A connection refused or closed is what an exit looks like
-                // from here, a moment before the exit itself can be seen.
-                Err(err) => {
-                    let deadline = Instant::now() + Duration::from_secs(1);
-                    break loop {
-                        if let Ok(Some(status)) = child.try_wait() {
-                            break status;
-                        }
-                        if Instant::now() >= deadline {
-                            return Err(err);
-                        }
-                        tokio::time::sleep(CHILD_POLL).await;
-                    };
-                }
-            },
-            _ = tokio::time::sleep(CHILD_POLL) => {
-                if let Ok(Some(status)) = child.try_wait() {
-                    // An answer sent just before the exit still counts.
-                    if let Ok(Ok(answer)) = tokio::time::timeout(CHILD_POLL, &mut fut).await {
-                        return Ok(Some(answer));
-                    }
-                    break status;
-                }
-            }
-        }
-    };
-    if status.success() {
-        return Ok(None);
-    }
-    anyhow::bail!("supervisor exited ({status}) before it was ready");
-}
-
 async fn ipc_accept_loop(
     mut acceptor: ipc::Acceptor,
     state: StateTracker,
@@ -1898,7 +1870,7 @@ async fn handle_client(
     };
     match req {
         protocol::Request::Ps => {
-            let snap = state.snapshot();
+            let snap = state.current(&bus).await;
             let _ = protocol::write_response(&mut wr, &protocol::Response::ps(snap, started_from))
                 .await;
         }
@@ -1921,7 +1893,7 @@ async fn handle_client(
             // closed connection.
             let resp = match state.wait_built().await {
                 Ok(()) => protocol::Response::ok(),
-                Err(reason) => protocol::Response::err(reason),
+                Err(failure) => protocol::Response::err(failure.reason).about(failure.services),
             };
             let _ = protocol::write_response(&mut wr, &resp).await;
         }
@@ -1963,28 +1935,39 @@ async fn handle_client(
     }
 }
 
-/// Hand a lifecycle command to the kernel and hold the connection until it
-/// answers, the way `wait` does. The client owns the timeout.
+/// Run a lifecycle command for a client, holding the connection until it is
+/// answered, the way `wait` does. The client owns the timeout.
 async fn lifecycle(
     state: &StateTracker,
     msg_tx: &mpsc::UnboundedSender<KernelMsg>,
     req: LifecycleReq,
 ) -> protocol::Response {
+    match command(state, msg_tx, req).await {
+        Ok(()) => protocol::Response::ok(),
+        Err(reason) => protocol::Response::err(reason),
+    }
+}
+
+/// Hand a lifecycle command to the kernel and wait for its answer.
+async fn command(
+    state: &StateTracker,
+    msg_tx: &mpsc::UnboundedSender<KernelMsg>,
+    req: LifecycleReq,
+) -> Result<(), String> {
     // The kernel only drains its command channel once it is past startup, so
     // a command sent before that would wait on an answer nobody is coming to
     // give.
     if state.startup() == Startup::Pending {
-        return protocol::Response::err("the stack is still starting");
+        return Err("the stack is still starting".to_string());
     }
 
     let (reply, answer) = oneshot::channel();
     if msg_tx.send(KernelMsg::Lifecycle { req, reply }).is_err() {
-        return protocol::Response::err("the supervisor is not accepting commands");
+        return Err("the supervisor is not accepting commands".to_string());
     }
     match answer.await {
-        Ok(Ok(())) => protocol::Response::ok(),
-        Ok(Err(reason)) => protocol::Response::err(reason),
-        Err(_) => protocol::Response::err("the supervisor stopped before the command finished"),
+        Ok(result) => result,
+        Err(_) => Err("the supervisor stopped before the command finished".to_string()),
     }
 }
 
@@ -2505,7 +2488,7 @@ mod tests {
     struct Setup {
         force_kill: bool,
         probe: Option<Arc<dyn Probe>>,
-        detached: bool,
+        stop_hint: Option<String>,
         /// Service that reports itself already gone the first time the kernel
         /// asks, as one that died while a later wave was still coming up.
         dies_during_startup: Option<String>,
@@ -2645,7 +2628,8 @@ mod tests {
             shutdown_tx: shutdown_tx.clone(),
             registry,
             state: state.clone(),
-            detached: setup.detached,
+            stop_hint: setup.stop_hint,
+            workspace: PathBuf::new(),
             no_build: setup.no_build,
             build_timeout: match setup.build_timeout.is_zero() {
                 true => Duration::from_secs(600),
@@ -2872,20 +2856,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn sigterm_asks_for_a_shutdown() {
-        // The handler is in place once this returns, so the signal below is
-        // caught rather than left to end the test process.
-        let asked_to_stop = stop_signal().expect("install handlers");
-        unsafe {
-            libc::raise(libc::SIGTERM);
-        }
-        tokio::time::timeout(Duration::from_secs(5), asked_to_stop)
-            .await
-            .expect("SIGTERM must resolve the stop signal");
-    }
-
     #[tokio::test]
     async fn services_stop_in_reverse_wave_order() {
         let ran = run_to_shutdown(&[("db", &[]), ("api", &["db"])], Setup::default()).await;
@@ -3051,23 +3021,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_detached_supervisor_does_not_advise_ctrl_c() {
+    async fn the_reader_is_told_how_to_stop_by_whoever_knows() {
         let ran = run_to_shutdown(
             &[("a", &[])],
             Setup {
-                detached: true,
+                stop_hint: Some("Pull the plug.".to_string()),
                 ..Setup::default()
             },
         )
         .await;
 
-        let running = ran
-            .lines()
-            .into_iter()
-            .find(|line| line.contains("service(s) running"))
-            .expect("the running line must be emitted");
-        assert!(running.contains("arig down"), "got: {running}");
-        assert!(!running.contains("Ctrl+C"), "got: {running}");
+        assert!(
+            ran.lines()
+                .contains(&"arig: 1 service(s) running. Pull the plug."),
+            "got: {:?}",
+            ran.lines()
+        );
     }
 
     #[tokio::test]

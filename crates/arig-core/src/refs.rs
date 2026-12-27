@@ -10,9 +10,16 @@ use std::collections::HashMap;
 
 /// Where a service can be reached from the host arig runs on.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Address {
-    host: String,
-    port: String,
+pub struct Address {
+    /// An IPv6 literal keeps its brackets.
+    pub host: String,
+    pub port: u16,
+}
+
+impl std::fmt::Display for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.host, self.port)
+    }
 }
 
 /// The host a published container port is reached on.
@@ -38,7 +45,7 @@ pub fn resolve_env(config: &mut ArigConfig) -> anyhow::Result<()> {
 /// The address a service declares, from the first of these it has: the
 /// target of its readiness probe, which is by definition where it answers,
 /// then the host side of its first published port.
-fn address(service: &ServiceConfig) -> Option<Address> {
+pub fn address(service: &ServiceConfig) -> Option<Address> {
     let ready = service.ready.as_ref();
     ready
         .and_then(|ready| ready.tcp.as_deref())
@@ -54,12 +61,12 @@ fn address(service: &ServiceConfig) -> Option<Address> {
 /// `host:port`, where the host may be a bracketed IPv6 literal.
 fn split_host_port(addr: &str) -> Option<Address> {
     let (host, port) = addr.rsplit_once(':')?;
-    if host.is_empty() || port.parse::<u16>().is_err() {
+    if host.is_empty() {
         return None;
     }
     Some(Address {
         host: host.to_string(),
-        port: port.to_string(),
+        port: port.parse().ok()?,
     })
 }
 
@@ -78,17 +85,16 @@ fn http_address(url: &str) -> Option<Address> {
     }
     Some(Address {
         host: authority.to_string(),
-        port: "80".to_string(),
+        port: 80,
     })
 }
 
 /// The host side of a `ports:` entry, "host:container" or a bare port.
 fn published(entry: &str) -> Option<Address> {
     let host_port = entry.split(':').next()?;
-    host_port.parse::<u16>().ok()?;
     Some(Address {
         host: LOCALHOST.to_string(),
-        port: host_port.to_string(),
+        port: host_port.parse().ok()?,
     })
 }
 
@@ -151,7 +157,7 @@ fn lookup(
     };
     match field {
         "host" => Ok(address.host.clone()),
-        "port" => Ok(address.port.clone()),
+        "port" => Ok(address.port.to_string()),
         _ => Err(format!(
             "${{{service}.{field}}}: unknown field '{field}', expected host or port"
         )),
