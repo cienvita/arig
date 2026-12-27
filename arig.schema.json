@@ -39,6 +39,13 @@
     "ReadyProbe": {
       "type": "object",
       "properties": {
+        "command": {
+          "description": "Command to run. Probe passes when it exits 0. Runs on the host through\nthe system shell, in the service's working_dir with its env, whatever\nthe runtime. A run still going after 10s is killed and tried again.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "http": {
           "description": "URL to GET, e.g. \"http://127.0.0.1:8080/healthz\". Probe passes on a\nstatus from 200 to 399. Plain http only.",
           "type": [

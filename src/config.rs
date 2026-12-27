@@ -153,6 +153,10 @@ pub struct ReadyProbe {
     /// URL to GET, e.g. "http://127.0.0.1:8080/healthz". Probe passes on a
     /// status from 200 to 399. Plain http only.
     pub http: Option<String>,
+    /// Command to run. Probe passes when it exits 0. Runs on the host through
+    /// the system shell, in the service's working_dir with its env, whatever
+    /// the runtime. A run still going after 10s is killed and tried again.
+    pub command: Option<String>,
     /// Total time to keep retrying before giving up. e.g. "30s", "1m 30s".
     #[serde(default = "default_probe_timeout", with = "humantime_serde")]
     #[schemars(with = "String")]

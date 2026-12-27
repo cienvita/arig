@@ -1,7 +1,7 @@
 //! The built-in probe: a service is ready once something accepts a TCP
 //! connection on its address.
 
-use super::{Probe, ReadyCheck};
+use super::{HostContext, Probe, ReadyCheck};
 use crate::config::ReadyProbe;
 use async_trait::async_trait;
 use std::time::Duration;
@@ -26,7 +26,11 @@ impl Probe for TcpProbe {
         spec.tcp.is_some()
     }
 
-    fn prepare(&self, spec: &ReadyProbe) -> anyhow::Result<Box<dyn ReadyCheck>> {
+    fn prepare(
+        &self,
+        spec: &ReadyProbe,
+        _context: &HostContext,
+    ) -> anyhow::Result<Box<dyn ReadyCheck>> {
         let addr = spec
             .tcp
             .clone()
@@ -63,12 +67,15 @@ mod tests {
         ReadyProbe {
             tcp: tcp.map(|s| s.to_string()),
             http: None,
+            command: None,
             timeout: Duration::from_secs(60),
         }
     }
 
     fn check(addr: &str) -> Box<dyn ReadyCheck> {
-        TcpProbe.prepare(&spec(Some(addr))).expect("prepare")
+        TcpProbe
+            .prepare(&spec(Some(addr)), &HostContext::default())
+            .expect("prepare")
     }
 
     #[test]

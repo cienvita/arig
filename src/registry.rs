@@ -3,9 +3,10 @@
 
 use crate::config::ReadyProbe;
 use crate::event::Bus;
+use crate::probe::command::CommandProbe;
 use crate::probe::http::HttpProbe;
 use crate::probe::tcp::TcpProbe;
-use crate::probe::{Probe, ReadyCheck};
+use crate::probe::{HostContext, Probe, ReadyCheck};
 use crate::runtime::Runtime;
 use crate::runtime::docker::DockerRuntime;
 use crate::runtime::process::ProcessRuntime;
@@ -41,6 +42,7 @@ impl Registry {
         registry.register(Arc::new(DockerRuntime::new(bus.clone())));
         registry.register_probe(Arc::new(TcpProbe));
         registry.register_probe(Arc::new(HttpProbe));
+        registry.register_probe(Arc::new(CommandProbe));
         registry.register_sink(Box::new(ConsoleSink));
         registry.register_sink(Box::new(FileSink::new(
             session_dir.to_path_buf(),
@@ -75,7 +77,11 @@ impl Registry {
 
     /// Resolve the check a `ready:` block asks for. A block that names no
     /// probe is not an error: the service counts as ready once it has started.
-    pub fn ready_check(&self, spec: &ReadyProbe) -> anyhow::Result<Option<BoundProbe>> {
+    pub fn ready_check(
+        &self,
+        spec: &ReadyProbe,
+        context: &HostContext,
+    ) -> anyhow::Result<Option<BoundProbe>> {
         let mut claimed: Vec<&Arc<dyn Probe>> =
             self.probes.values().filter(|p| p.claims(spec)).collect();
 
@@ -93,7 +99,7 @@ impl Registry {
         };
         Ok(Some(BoundProbe {
             kind: probe.name(),
-            check: probe.prepare(spec)?,
+            check: probe.prepare(spec, context)?,
         }))
     }
 }
@@ -134,7 +140,11 @@ mod tests {
             true
         }
 
-        fn prepare(&self, _spec: &ReadyProbe) -> anyhow::Result<Box<dyn ReadyCheck>> {
+        fn prepare(
+            &self,
+            _spec: &ReadyProbe,
+            _context: &HostContext,
+        ) -> anyhow::Result<Box<dyn ReadyCheck>> {
             unreachable!("an ambiguous block is rejected before anything is prepared")
         }
     }
@@ -143,6 +153,7 @@ mod tests {
         ReadyProbe {
             tcp: tcp.map(|s| s.to_string()),
             http: None,
+            command: None,
             timeout: std::time::Duration::from_secs(60),
         }
     }
@@ -150,7 +161,7 @@ mod tests {
     #[test]
     fn a_tcp_block_resolves_to_the_tcp_probe() {
         let bound = builtins()
-            .ready_check(&spec(Some("127.0.0.1:5432")))
+            .ready_check(&spec(Some("127.0.0.1:5432")), &HostContext::default())
             .expect("resolve")
             .expect("a tcp address selects a probe");
 
@@ -165,12 +176,27 @@ mod tests {
             ..spec(None)
         };
         let bound = builtins()
-            .ready_check(&block)
+            .ready_check(&block, &HostContext::default())
             .expect("resolve")
             .expect("an http url selects a probe");
 
         assert_eq!(bound.kind, crate::probe::http::NAME);
         assert_eq!(bound.check.target(), "http://127.0.0.1:8080/healthz");
+    }
+
+    #[test]
+    fn a_command_block_resolves_to_the_command_probe() {
+        let block = ReadyProbe {
+            command: Some("pg_isready".to_string()),
+            ..spec(None)
+        };
+        let bound = builtins()
+            .ready_check(&block, &HostContext::default())
+            .expect("resolve")
+            .expect("a command selects a probe");
+
+        assert_eq!(bound.kind, crate::probe::command::NAME);
+        assert_eq!(bound.check.target(), "pg_isready");
     }
 
     #[test]
@@ -180,7 +206,7 @@ mod tests {
             ..spec(Some("127.0.0.1:8080"))
         };
         let err = builtins()
-            .ready_check(&block)
+            .ready_check(&block, &HostContext::default())
             .err()
             .expect("a block must pick one probe");
         assert!(err.to_string().contains("http, tcp"), "got: {err}");
@@ -189,7 +215,7 @@ mod tests {
     #[test]
     fn a_block_that_names_no_probe_resolves_to_nothing() {
         let bound = builtins()
-            .ready_check(&spec(None))
+            .ready_check(&spec(None), &HostContext::default())
             .expect("an empty ready block is allowed");
 
         assert!(bound.is_none());
@@ -201,7 +227,7 @@ mod tests {
         registry.register_probe(Arc::new(GreedyProbe));
 
         let err = registry
-            .ready_check(&spec(Some("127.0.0.1:5432")))
+            .ready_check(&spec(Some("127.0.0.1:5432")), &HostContext::default())
             .err()
             .expect("an ambiguous block must not resolve");
         assert!(err.to_string().contains("greedy, tcp"), "got: {err}");
