@@ -131,6 +131,13 @@ fails in the terminal that asked for the stack, with the build's own output
 in the supervisor log, rather than surfacing only to whoever runs
 `arig wait` later.
 
+`arig up -d --wait` goes on to hold until the stack is ready, and fails for
+the reasons `arig wait` does. It has no time limit of its own: a probe gives
+up after its `timeout:` and so does a oneshot that has one, and either ends
+the wait. `--wait-timeout` adds a limit, counted from the end of the build
+stage, for what those do not cover, such as pulling an image. Reaching it
+fails the command and leaves the stack up.
+
 `arig wait` blocks until every wave is up and every readiness probe has
 passed, then exits 0. It exits non-zero, reporting why, if a build fails, a
 probe never passes, a oneshot fails, a service exits while the stack is still
@@ -146,7 +153,9 @@ reports what was asked for, so a service stopped on purpose reads differently
 from one that died. `RESTARTS`, `UPTIME` and `NOTE` appear when there is
 something to say; `NOTE` marks a row whose dependency is no longer running.
 
-`arig down` stops everything.
+`arig down` stops everything. `--timeout` (default 2m) is how long to wait for
+that, and needs to be longer than the slowest `shutdown:` hook. Reaching it
+fails the command; the stack goes on stopping.
 
 `arig run <service>` runs a oneshot again against the stack that is up, and
 returns once it has exited, non-zero if it failed. Its output goes to the

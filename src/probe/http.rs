@@ -267,9 +267,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_closed_port_reports_why_it_failed() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("local addr").to_string();
-        drop(listener);
+        // Bound but never listening, so it refuses, and held to the end so
+        // that no test running alongside is handed the same port.
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        socket
+            .bind("127.0.0.1:0".parse().expect("address"))
+            .expect("bind");
+        let addr = socket.local_addr().expect("local addr").to_string();
 
         let err = check(&format!("http://{addr}/"))
             .await

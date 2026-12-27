@@ -61,9 +61,22 @@ enum Commands {
         /// Give up on the build stage as a whole after this long, e.g. "5m"
         #[arg(long, default_value = "10m", value_parser = humantime::parse_duration)]
         build_timeout: std::time::Duration,
+        /// With --detach, return once every service has started and every
+        /// readiness probe passed, as `arig wait` does
+        #[arg(long, requires = "detach")]
+        wait: bool,
+        /// With --wait, give up after this long, counted from the end of the
+        /// build stage. Without it only the limits in the config apply.
+        #[arg(long, requires = "wait", value_name = "TIMEOUT", value_parser = humantime::parse_duration)]
+        wait_timeout: Option<std::time::Duration>,
     },
     /// Stop all services
-    Down,
+    Down {
+        /// Give up waiting for them to stop after this long, e.g. "30s", "5m".
+        /// They go on stopping regardless.
+        #[arg(long, default_value = "2m", value_parser = humantime::parse_duration)]
+        timeout: std::time::Duration,
+    },
     /// List services tracked by the supervisor for this workspace
     Ps,
     /// Block until every service has started and every readiness probe passed
@@ -272,6 +285,8 @@ async fn run(cli: Cli) -> anyhow::Result<Option<Done>> {
             detach,
             no_build,
             build_timeout,
+            wait,
+            wait_timeout,
         } => {
             let config = config::ArigConfig::load(&cli.file)?;
             let opts = supervisor::UpOptions {
@@ -280,7 +295,10 @@ async fn run(cli: Cli) -> anyhow::Result<Option<Done>> {
                 build_timeout,
             };
             if detach {
-                supervisor::detach_and_exit(&cli.file, &opts)
+                let wait = wait.then_some(supervisor::WaitReady {
+                    timeout: wait_timeout,
+                });
+                supervisor::detach_and_exit(&cli.file, &opts, wait)
                     .await
                     .map(|()| None)
             } else {
@@ -289,9 +307,9 @@ async fn run(cli: Cli) -> anyhow::Result<Option<Done>> {
                     .map(|()| None)
             }
         }
-        Commands::Down => {
+        Commands::Down { timeout } => {
             let cwd = std::env::current_dir()?;
-            client::down(&cwd).await.map(Some)
+            client::down(&cwd, timeout).await.map(Some)
         }
         Commands::Run { service, timeout } => {
             let cwd = std::env::current_dir()?;
