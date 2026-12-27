@@ -1,21 +1,13 @@
-mod client;
-mod config;
-mod dag;
-mod event;
-mod ipc;
-mod logs;
-mod probe;
-mod protocol;
-mod refs;
-mod registry;
-mod runtime;
-mod sink;
-mod state;
-mod supervisor;
+mod console;
+mod detach;
+mod platform;
+mod table;
+mod up;
 mod update;
 
+use arig_core::client::{self, Done};
+use arig_core::{config, logs, protocol};
 use clap::{Parser, Subcommand, ValueEnum};
-use client::Done;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -202,9 +194,9 @@ fn report(format: Format, result: anyhow::Result<Option<Done>>) -> i32 {
                 if let Some(config) = config {
                     eprintln!("arig: started from {config}");
                 }
-                client::print_ps(&rows, &rows)
+                table::print_ps(&rows, &rows)
             }
-            Ok(Some(Done::Service { row, all })) => client::print_ps(&[row], &all),
+            Ok(Some(Done::Service { row, all })) => table::print_ps(&[row], &all),
             Ok(None) => {}
             Err(err) => {
                 // What returning the error from main would print.
@@ -285,14 +277,12 @@ async fn run(cli: Cli) -> anyhow::Result<Option<Done>> {
             std::env::set_current_dir(&workspace)
                 .map_err(|e| anyhow::anyhow!("failed to chdir to {}: {e}", workspace.display()))?;
             let config = config::ArigConfig::load(&cli.file)?;
-            let opts = supervisor::UpOptions {
+            let opts = up::UpOptions {
                 detached: true,
                 no_build,
                 build_timeout,
             };
-            supervisor::up(config, Some(cli.file), opts)
-                .await
-                .map(|()| None)
+            up::up(config, cli.file, opts).await.map(|()| None)
         }
         Commands::Up {
             detach,
@@ -302,22 +292,20 @@ async fn run(cli: Cli) -> anyhow::Result<Option<Done>> {
             wait_timeout,
         } => {
             let config = config::ArigConfig::load(&cli.file)?;
-            let opts = supervisor::UpOptions {
+            let opts = up::UpOptions {
                 detached: detach,
                 no_build,
                 build_timeout,
             };
             if detach {
-                let wait = wait.then_some(supervisor::WaitReady {
+                let wait = wait.then_some(detach::WaitReady {
                     timeout: wait_timeout,
                 });
-                supervisor::detach_and_exit(&cli.file, &opts, wait)
+                detach::detach_and_exit(&cli.file, &opts, wait)
                     .await
                     .map(|()| None)
             } else {
-                supervisor::up(config, Some(cli.file), opts)
-                    .await
-                    .map(|()| None)
+                up::up(config, cli.file, opts).await.map(|()| None)
             }
         }
         Commands::Down { timeout } => {

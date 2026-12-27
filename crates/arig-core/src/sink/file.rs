@@ -139,6 +139,7 @@ mod tests {
             bus,
             vec![Box::new(FileSink::new(dir.to_path_buf(), bus.clone()))],
         )
+        .0
     }
 
     #[tokio::test]

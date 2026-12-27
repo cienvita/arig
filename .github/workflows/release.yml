@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: check that the tag matches the crate version
         run: |
-          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "arig") | .version')
           if [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "tag $GITHUB_REF_NAME does not match crate version $version" >&2
             exit 1

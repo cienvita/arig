@@ -29,6 +29,25 @@ impl Endpoint {
     }
 }
 
+/// The workspace has a supervisor already.
+#[derive(Debug)]
+pub struct AlreadyRunning {
+    /// Which process it is, where that is known.
+    pub pid: Option<i32>,
+}
+
+impl std::fmt::Display for AlreadyRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another supervisor is already running for this workspace")?;
+        match self.pid {
+            Some(pid) => write!(f, " (pid {pid})"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for AlreadyRunning {}
+
 /// Longest path an AF_UNIX address can hold, NUL terminator included. Linux
 /// allows 108 bytes, macOS and the BSDs 104.
 #[cfg(all(unix, target_os = "linux"))]
@@ -145,10 +164,17 @@ pub fn bind(endpoint: &Endpoint) -> Result<Listener> {
     use tokio::net::windows::named_pipe::ServerOptions;
     // first_pipe_instance(true) makes create() fail if anyone else already owns
     // this name, so two supervisors for the same workspace can't both bind.
-    ServerOptions::new()
+    match ServerOptions::new()
         .first_pipe_instance(true)
         .create(&endpoint.address)
-        .with_context(|| format!("bind named pipe {}", endpoint.address))
+    {
+        Ok(listener) => Ok(listener),
+        // What asking to be the first is refused with when someone is.
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(AlreadyRunning { pid: None }.into())
+        }
+        Err(err) => Err(err).with_context(|| format!("bind named pipe {}", endpoint.address)),
+    }
 }
 
 #[cfg(unix)]
@@ -162,7 +188,7 @@ fn cleanup_stale(endpoint: &Endpoint) -> Result<()> {
         && let Ok(pid) = text.trim().parse::<i32>()
         && pid_alive(pid)
     {
-        anyhow::bail!("another supervisor is already running for this workspace (pid {pid})");
+        return Err(AlreadyRunning { pid: Some(pid) }.into());
     }
     let _ = std::fs::remove_file(sock);
     let _ = std::fs::remove_file(&endpoint.pidfile);

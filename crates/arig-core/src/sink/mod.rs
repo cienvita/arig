@@ -1,8 +1,7 @@
 //! Where events turn into output. A sink sees the whole stream in order and
 //! decides what to write; the kernel does not know what is attached to it.
 
-pub mod console;
-pub mod file;
+pub(crate) mod file;
 
 use crate::event::{Bus, Cursor, Event};
 use tokio::sync::broadcast::error::RecvError;
@@ -17,12 +16,16 @@ pub trait LogSink: Send {
 }
 
 /// Feed every sink from one task, so they all see the same events in the same
-/// order. The returned cursor is what `Bus::drain` waits on before exit.
-pub fn spawn(bus: &Bus, mut sinks: Vec<Box<dyn LogSink>>) -> Cursor {
+/// order. The returned cursor is what `Bus::drain` waits on before the task is
+/// aborted. It has to be: a sink may hold the bus, which then never closes.
+pub(crate) fn spawn(
+    bus: &Bus,
+    mut sinks: Vec<Box<dyn LogSink>>,
+) -> (Cursor, tokio::task::JoinHandle<()>) {
     let cursor = Cursor::default();
     let mut rx = bus.subscribe();
     let progress = cursor.clone();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         loop {
             match rx.recv().await {
                 Ok(event) => {
@@ -41,5 +44,5 @@ pub fn spawn(bus: &Bus, mut sinks: Vec<Box<dyn LogSink>>) -> Cursor {
             }
         }
     });
-    cursor
+    (cursor, task)
 }
