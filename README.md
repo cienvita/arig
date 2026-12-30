@@ -297,10 +297,11 @@ A cargo workspace of three crates, under `crates/`:
   the other two need and is not stable.
 - `arig-test`: the helper for tests above
 
-Each has a version of its own, and is on crates.io. `arig` is released by
-pushing a `v*` tag; `arig-test` by pushing an `arig-test-v*` tag, without a
-GitHub release: `arig update` and the installers take the latest release of
-this repository to be the command.
+Each has a version of its own, and is on crates.io. Pushing a `v*` tag
+releases `arig`: it builds the binaries, then publishes to crates.io each of
+the three crates whose version is not there yet. `arig-core` and `arig-test`
+have no GitHub release of their own: `arig update` and the installers take the
+latest release of this repository to be the command.
 
 ## AI usage
 

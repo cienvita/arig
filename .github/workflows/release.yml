@@ -80,3 +80,30 @@ jobs:
             sha256sum "$asset" > "$asset.sha256"
           fi
           gh release upload "$GITHUB_REF_NAME" "$asset" "$asset.sha256" --clobber
+
+  # crates.io keeps a version for good, so this waits until every binary has
+  # built. arig-core and arig-test have versions of their own, which do not
+  # change with every release: a version that is already there is skipped.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          # In this order: arig-test and arig depend on arig-core.
+          for crate in arig-core arig-test arig; do
+            version=$(cargo metadata --no-deps --format-version 1 | jq -r --arg crate "$crate" '.packages[] | select(.name == $crate) | .version')
+            curl -fsS "https://index.crates.io/ar/ig/$crate" -o published.json
+            if jq -e --arg version "$version" 'select(.vers == $version)' published.json > /dev/null; then
+              echo "$crate $version is already on crates.io"
+            else
+              cargo publish --locked -p "$crate"
+            fi
+            rm published.json
+          done
