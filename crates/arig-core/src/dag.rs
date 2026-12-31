@@ -83,8 +83,6 @@ mod tests {
             runtime: crate::registry::DEFAULT_RUNTIME.to_string(),
             command: Some(command.to_string()),
             build: None,
-            image: None,
-            ports: Vec::new(),
             service_type: Default::default(),
             working_dir: None,
             env: HashMap::new(),
@@ -93,18 +91,17 @@ mod tests {
             timeout: None,
             shutdown: None,
             restart: Default::default(),
+            address: None,
+            blocks: Default::default(),
         }
     }
 
     #[test]
     fn no_dependencies() {
-        let config = ArigConfig {
-            dirs: Default::default(),
-            services: HashMap::from([
-                ("a".into(), svc("echo a", vec![])),
-                ("b".into(), svc("echo b", vec![])),
-            ]),
-        };
+        let config = ArigConfig::of(HashMap::from([
+            ("a".into(), svc("echo a", vec![])),
+            ("b".into(), svc("echo b", vec![])),
+        ]));
         let waves = toposort(&config).unwrap();
         assert_eq!(waves.len(), 1);
         assert_eq!(waves[0].len(), 2);
@@ -112,14 +109,11 @@ mod tests {
 
     #[test]
     fn linear_chain() {
-        let config = ArigConfig {
-            dirs: Default::default(),
-            services: HashMap::from([
-                ("db".into(), svc("echo db", vec![])),
-                ("api".into(), svc("echo api", vec!["db"])),
-                ("web".into(), svc("echo web", vec!["api"])),
-            ]),
-        };
+        let config = ArigConfig::of(HashMap::from([
+            ("db".into(), svc("echo db", vec![])),
+            ("api".into(), svc("echo api", vec!["db"])),
+            ("web".into(), svc("echo web", vec!["api"])),
+        ]));
         let waves = toposort(&config).unwrap();
         assert_eq!(waves.len(), 3);
         assert_eq!(waves[0], vec!["db"]);
@@ -129,15 +123,12 @@ mod tests {
 
     #[test]
     fn diamond() {
-        let config = ArigConfig {
-            dirs: Default::default(),
-            services: HashMap::from([
-                ("db".into(), svc("echo db", vec![])),
-                ("cache".into(), svc("echo cache", vec!["db"])),
-                ("api".into(), svc("echo api", vec!["db"])),
-                ("web".into(), svc("echo web", vec!["cache", "api"])),
-            ]),
-        };
+        let config = ArigConfig::of(HashMap::from([
+            ("db".into(), svc("echo db", vec![])),
+            ("cache".into(), svc("echo cache", vec!["db"])),
+            ("api".into(), svc("echo api", vec!["db"])),
+            ("web".into(), svc("echo web", vec!["cache", "api"])),
+        ]));
         let waves = toposort(&config).unwrap();
         assert_eq!(waves.len(), 3);
         assert_eq!(waves[0], vec!["db"]);
@@ -148,22 +139,19 @@ mod tests {
 
     #[test]
     fn cycle_detected() {
-        let config = ArigConfig {
-            dirs: Default::default(),
-            services: HashMap::from([
-                ("a".into(), svc("echo a", vec!["b"])),
-                ("b".into(), svc("echo b", vec!["a"])),
-            ]),
-        };
+        let config = ArigConfig::of(HashMap::from([
+            ("a".into(), svc("echo a", vec!["b"])),
+            ("b".into(), svc("echo b", vec!["a"])),
+        ]));
         assert!(toposort(&config).is_err());
     }
 
     #[test]
     fn unknown_dependency() {
-        let config = ArigConfig {
-            dirs: Default::default(),
-            services: HashMap::from([("a".into(), svc("echo a", vec!["nonexistent"]))]),
-        };
+        let config = ArigConfig::of(HashMap::from([(
+            "a".into(),
+            svc("echo a", vec!["nonexistent"]),
+        )]));
         assert!(toposort(&config).is_err());
     }
 }

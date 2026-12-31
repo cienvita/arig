@@ -671,8 +671,6 @@ mod tests {
             runtime: NAME.to_string(),
             command: Some(command.to_string()),
             build: None,
-            image: None,
-            ports: Vec::new(),
             service_type,
             working_dir: None,
             env: HashMap::new(),
@@ -681,6 +679,8 @@ mod tests {
             timeout: None,
             shutdown: None,
             restart: Default::default(),
+            address: None,
+            blocks: Default::default(),
         }
     }
 

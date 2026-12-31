@@ -3,7 +3,8 @@
 //!
 //! Nothing here is discovered at run time. An address is whatever the
 //! service's own block already says, so a reference resolves when the config
-//! is loaded and a bad one fails before anything starts.
+//! is loaded and a bad one fails before anything starts. The config works the
+//! addresses out; see `ArigConfig::address`.
 
 use crate::config::{ArigConfig, ServiceConfig};
 use std::collections::HashMap;
@@ -22,15 +23,13 @@ impl std::fmt::Display for Address {
     }
 }
 
-/// The host a published container port is reached on.
-const LOCALHOST: &str = "127.0.0.1";
-
-/// Replace every reference in every service's `env:` values.
+/// Replace every reference in every service's `env:` values, with the
+/// addresses the config has worked out.
 pub fn resolve_env(config: &mut ArigConfig) -> anyhow::Result<()> {
     let addresses: HashMap<String, Option<Address>> = config
         .services
-        .iter()
-        .map(|(name, service)| (name.clone(), address(service)))
+        .keys()
+        .map(|name| (name.clone(), config.addresses.get(name).cloned()))
         .collect();
 
     for (name, service) in config.services.iter_mut() {
@@ -42,24 +41,19 @@ pub fn resolve_env(config: &mut ArigConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The address a service declares, from the first of these it has: the
-/// target of its readiness probe, which is by definition where it answers,
-/// then the host side of its first published port.
-pub fn address(service: &ServiceConfig) -> Option<Address> {
-    let ready = service.ready.as_ref();
+/// The target of a service's readiness probe, which is by definition where
+/// it answers.
+pub fn probed(service: &ServiceConfig) -> Option<Address> {
+    let ready = service.ready.as_ref()?;
     ready
-        .and_then(|ready| ready.tcp.as_deref())
+        .tcp
+        .as_deref()
         .and_then(split_host_port)
-        .or_else(|| {
-            ready
-                .and_then(|ready| ready.http.as_deref())
-                .and_then(http_address)
-        })
-        .or_else(|| service.ports.first().and_then(|port| published(port)))
+        .or_else(|| ready.http.as_deref().and_then(http_address))
 }
 
 /// `host:port`, where the host may be a bracketed IPv6 literal.
-fn split_host_port(addr: &str) -> Option<Address> {
+pub fn split_host_port(addr: &str) -> Option<Address> {
     let (host, port) = addr.rsplit_once(':')?;
     if host.is_empty() {
         return None;
@@ -86,15 +80,6 @@ fn http_address(url: &str) -> Option<Address> {
     Some(Address {
         host: authority.to_string(),
         port: 80,
-    })
-}
-
-/// The host side of a `ports:` entry, "host:container" or a bare port.
-fn published(entry: &str) -> Option<Address> {
-    let host_port = entry.split(':').next()?;
-    Some(Address {
-        host: LOCALHOST.to_string(),
-        port: host_port.parse().ok()?,
     })
 }
 
@@ -152,7 +137,7 @@ fn lookup(
     };
     let Some(address) = address else {
         return Err(format!(
-            "${{{service}.{field}}}: '{service}' declares no address; give it a ready.tcp, a ready.http or a ports entry"
+            "${{{service}.{field}}}: '{service}' declares no address; give it an address, a ready.tcp, a ready.http or a published docker port"
         ));
     };
     match field {
@@ -169,9 +154,7 @@ mod tests {
     use super::*;
 
     fn stack(yaml: &str) -> anyhow::Result<ArigConfig> {
-        let mut config: ArigConfig = serde_yaml::from_str(yaml).expect("the test config parses");
-        resolve_env(&mut config)?;
-        Ok(config)
+        ArigConfig::parse(yaml, std::path::Path::new(""))
     }
 
     fn env_of(yaml: &str, service: &str, key: &str) -> String {
@@ -207,13 +190,13 @@ mod tests {
 
     #[test]
     fn a_published_port_is_reached_on_localhost() {
-        let yaml = "services:\n  cache:\n    runtime: docker\n    image: redis\n    ports: [\"16379:6379\"]\n  api:\n    command: api\n    env:\n      CACHE: ${cache.host}:${cache.port}\n";
+        let yaml = "services:\n  cache:\n    docker:\n      image: redis\n      ports: [\"16379:6379\"]\n  api:\n    command: api\n    env:\n      CACHE: ${cache.host}:${cache.port}\n";
         assert_eq!(env_of(yaml, "api", "CACHE"), "127.0.0.1:16379");
     }
 
     #[test]
     fn the_probe_wins_over_a_published_port() {
-        let yaml = "services:\n  db:\n    runtime: docker\n    image: pg\n    ports: [\"5432:5432\"]\n    ready:\n      tcp: 10.0.0.5:6543\n  api:\n    command: api\n    env:\n      DB: ${db.host}:${db.port}\n";
+        let yaml = "services:\n  db:\n    docker:\n      image: pg\n      ports: [\"5432:5432\"]\n    ready:\n      tcp: 10.0.0.5:6543\n  api:\n    command: api\n    env:\n      DB: ${db.host}:${db.port}\n";
         assert_eq!(env_of(yaml, "api", "DB"), "10.0.0.5:6543");
     }
 

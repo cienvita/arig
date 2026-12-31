@@ -1,17 +1,43 @@
+use crate::event::Bus;
+use crate::refs::{self, Address};
+use crate::registry::Registry;
+use crate::runtime::docker;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use std::collections::HashMap;
+use serde::de::DeserializeOwned;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Top-level arig config. Lives at `arig.yaml` by default.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 pub struct ArigConfig {
+    /// The format this file is written in. Left out, it is 1. It goes up only
+    /// when a change would alter what an existing config means; an arig that
+    /// reads a higher number than it knows refuses the file.
+    #[serde(default = "default_version")]
+    #[schemars(range(min = 1))]
+    pub version: u32,
     /// Directories arig writes to. Defaults under `.arig/var/`.
     #[serde(default)]
     pub dirs: DirsConfig,
     /// Services to supervise, keyed by service name.
     pub services: HashMap<String, ServiceConfig>,
+    /// What loading found that still works but should be changed. For
+    /// whatever loaded the config to show; nothing in here prints.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
+    /// Where each service that declares an address is reached, worked out
+    /// once when the config is loaded.
+    #[serde(skip)]
+    pub(crate) addresses: HashMap<String, Address>,
+}
+
+/// The newest config format this arig reads.
+pub const VERSION: u32 = 1;
+
+fn default_version() -> u32 {
+    VERSION
 }
 
 /// Filesystem locations arig manages.
@@ -56,9 +82,10 @@ pub enum ServiceType {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct ServiceConfig {
-    /// Which runtime runs this service. `process` runs it via the system
-    /// shell; `docker` runs it as a container.
-    #[serde(default = "default_runtime")]
+    /// Which runtime runs this service. Left out, it is the runtime whose
+    /// block the service has (`docker:` for one), or `process`, which runs
+    /// `command` via the system shell.
+    #[serde(default)]
     pub runtime: String,
     /// Command line to execute. Required by the `process` runtime. On
     /// `docker` it overrides the image's command, and may be omitted.
@@ -67,12 +94,6 @@ pub struct ServiceConfig {
     /// `arig restart --build`. Runs on the host through the system shell, in
     /// working_dir with env, whatever the runtime.
     pub build: Option<String>,
-    /// Container image. Required by the `docker` runtime, ignored otherwise.
-    pub image: Option<String>,
-    /// Ports to publish, as "host:container" or a bare port for both.
-    /// `docker` only.
-    #[serde(default)]
-    pub ports: Vec<String>,
     #[serde(rename = "type", default)]
     pub service_type: ServiceType,
     /// Working directory for the command. Relative to the config file's directory.
@@ -103,6 +124,28 @@ pub struct ServiceConfig {
     /// any exit.
     #[serde(default)]
     pub restart: RestartPolicy,
+    /// Where this service is reached from the host, as "host:port": what
+    /// `${name.host}` and `${name.port}` stand for. Left out, it is taken
+    /// from the readiness probe, then from the runtime (a docker service's
+    /// first published port).
+    pub address: Option<String>,
+    /// Every other key. A key named after a runtime is that runtime's block,
+    /// which it reads and checks itself.
+    #[serde(flatten)]
+    pub blocks: BTreeMap<String, serde_json::Value>,
+}
+
+impl ServiceConfig {
+    /// A runtime's block, read as the type the runtime expects. `None` when
+    /// the service has no such block.
+    pub fn block<T: DeserializeOwned>(&self, name: &str) -> anyhow::Result<Option<T>> {
+        let Some(value) = self.blocks.get(name) else {
+            return Ok(None);
+        };
+        serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|err| anyhow::anyhow!("`{name}:` block: {err}"))
+    }
 }
 
 /// What an exit nobody asked for leads to.
@@ -167,52 +210,106 @@ fn default_probe_timeout() -> Duration {
     Duration::from_secs(60)
 }
 
-fn default_runtime() -> String {
-    crate::registry::DEFAULT_RUNTIME.to_string()
-}
-
-/// A published port, as the docker runtime needs it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PortMapping {
-    pub host: u16,
-    pub container: u16,
-}
-
-impl PortMapping {
-    /// Parse a `ports:` entry: "8080:80", or "80" for the same port on both
-    /// sides. Rejected here rather than at spawn time so a typo fails before
-    /// anything starts.
-    pub fn parse(spec: &str) -> anyhow::Result<Self> {
-        let (host, container) = match spec.split_once(':') {
-            Some((h, c)) => (h, c),
-            None => (spec, spec),
-        };
-        let port = |s: &str, side| {
-            s.trim()
-                .parse::<u16>()
-                .map_err(|e| anyhow::anyhow!("{side} port '{s}' in '{spec}' is not a port: {e}"))
-        };
-        Ok(Self {
-            host: port(host, "host")?,
-            container: port(container, "container")?,
-        })
-    }
-}
-
 impl ArigConfig {
+    /// A config of these services and nothing else, for tests that build one
+    /// without a file.
+    #[cfg(test)]
+    pub(crate) fn of(services: HashMap<String, ServiceConfig>) -> Self {
+        Self {
+            version: VERSION,
+            dirs: DirsConfig::default(),
+            services,
+            warnings: Vec::new(),
+            addresses: HashMap::new(),
+        }
+    }
+
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let contents = std::fs::read_to_string(path)?;
-        let mut config: ArigConfig = serde_yaml::from_str(&contents)?;
-        config.rebase_working_dirs(path.parent().unwrap_or(Path::new("")));
-        crate::refs::resolve_env(&mut config)?;
+        Self::parse(&contents, path.parent().unwrap_or(Path::new("")))
+    }
+
+    /// Read a config from its text. `base` is the directory of the file it
+    /// came from, which a relative `working_dir` is taken from.
+    pub(crate) fn parse(contents: &str, base: &Path) -> anyhow::Result<Self> {
+        let mut config: ArigConfig = serde_yaml::from_str(contents)?;
+        if config.version == 0 || config.version > VERSION {
+            anyhow::bail!(
+                "this config is version {}, and this arig reads up to version {VERSION}; run `arig update`",
+                config.version
+            );
+        }
+        config.rebase_working_dirs(base);
+        // Only what a runtime says about a block is asked for here. Nothing
+        // is spawned, so nothing is emitted and the bus has no listener.
+        config.resolve(&Registry::with_builtins(&Bus::new(1)))?;
         Ok(config)
     }
 
-    /// Where a service is reached from the host, as its own block declares it:
-    /// what `${name.host}` and `${name.port}` stand for. `None` for a service
-    /// that is not in the config or declares no address.
-    pub fn address(&self, service: &str) -> Option<crate::refs::Address> {
-        crate::refs::address(self.services.get(service)?)
+    /// Settle what the text leaves open: which runtime each service runs on,
+    /// and where each is reached, which the references in `env:` then use.
+    fn resolve(&mut self, registry: &Registry) -> anyhow::Result<()> {
+        let mut names: Vec<String> = self.services.keys().cloned().collect();
+        names.sort_unstable();
+
+        for name in &names {
+            let service = self.services.get_mut(name).expect("a key of the map");
+            if let Some(warning) = move_old_docker_keys(name, service)? {
+                self.warnings.push(warning);
+            }
+            pick_runtime(name, service, registry)?;
+
+            let declared = match &service.address {
+                Some(address) => Some(refs::split_host_port(address).ok_or_else(|| {
+                    anyhow::anyhow!("service '{name}': address '{address}' is not host:port")
+                })?),
+                None => None,
+            };
+            let address = declared.or_else(|| refs::probed(service)).or_else(|| {
+                registry
+                    .runtime(&service.runtime)
+                    .ok()
+                    .and_then(|runtime| runtime.address(service))
+            });
+            if let Some(address) = address {
+                self.addresses.insert(name.clone(), address);
+            }
+        }
+
+        refs::resolve_env(self)
+    }
+
+    /// Where a service is reached from the host: what `${name.host}` and
+    /// `${name.port}` stand for. It is the service's `address:`, or else the
+    /// target of its readiness probe, or else what its runtime reports.
+    /// `None` for a service that is not in the config or declares no address.
+    pub fn address(&self, service: &str) -> Option<Address> {
+        self.addresses.get(service).cloned()
+    }
+
+    /// The JSON schema of the config file, with the block of every runtime
+    /// that has one.
+    pub fn schema() -> schemars::Schema {
+        let mut schema = schemars::schema_for!(ArigConfig);
+        let registry = Registry::with_builtins(&Bus::new(1));
+        let properties = schema
+            .get_mut("$defs")
+            .and_then(|defs| defs.get_mut("ServiceConfig"))
+            .and_then(|service| service.get_mut("properties"))
+            .and_then(|properties| properties.as_object_mut())
+            .expect("a service has properties");
+        for (name, block) in registry.block_schemas() {
+            properties.insert(name.to_string(), block.to_value());
+        }
+        // The empty string a missing `runtime:` is read as is not something
+        // to write: loading replaces it.
+        if let Some(runtime) = properties
+            .get_mut("runtime")
+            .and_then(|r| r.as_object_mut())
+        {
+            runtime.remove("default");
+        }
+        schema
     }
 
     /// Take what is still relative from `workspace`, and run every service
@@ -257,31 +354,259 @@ impl ArigConfig {
     }
 }
 
+/// `image` and `ports` used to sit beside the keys every service has. Until
+/// they stop being read there, put them where they belong now and say what
+/// to write instead.
+fn move_old_docker_keys(name: &str, service: &mut ServiceConfig) -> anyhow::Result<Option<String>> {
+    let image = service.blocks.remove("image");
+    let ports = service.blocks.remove("ports");
+    if image.is_none() && ports.is_none() {
+        return Ok(None);
+    }
+
+    if service.runtime != docker::NAME {
+        // Not a docker service: `image` was never read, and `ports` only
+        // gave the service an address when its probe had none to give.
+        let first = ports
+            .as_ref()
+            .and_then(|ports| ports.get(0))
+            .and_then(|port| {
+                port.as_str()
+                    .map(str::to_string)
+                    .or(port.as_u64().map(|n| n.to_string()))
+            })
+            .and_then(|port| docker::published(&port));
+        return Ok(Some(match first {
+            Some(address) if service.address.is_none() && refs::probed(service).is_none() => {
+                let warning = format!(
+                    "service '{name}': `ports` is for docker services, and will stop being read here in a later release. For the address it gave this service, write `address: {address}`"
+                );
+                service.address = Some(address.to_string());
+                warning
+            }
+            _ => format!(
+                "service '{name}': `image` and `ports` are for docker services and are ignored here"
+            ),
+        }));
+    }
+
+    if service.blocks.contains_key(docker::NAME) {
+        anyhow::bail!(
+            "service '{name}' has `image` or `ports` beside its `docker:` block; keep them in the block"
+        );
+    }
+    let mut block = serde_json::Map::new();
+    if let Some(image) = image {
+        block.insert("image".to_string(), image);
+    }
+    if let Some(ports) = ports {
+        block.insert("ports".to_string(), ports);
+    }
+    let block = serde_json::Value::Object(block);
+    let example = serde_yaml::to_string(&BTreeMap::from([(
+        name,
+        BTreeMap::from([(docker::NAME, &block)]),
+    )]))
+    .unwrap_or_default();
+    service.blocks.insert(docker::NAME.to_string(), block);
+    Ok(Some(format!(
+        "service '{name}': `image` and `ports` have moved into a `docker:` block, and will stop being read beside it in a later release. `runtime: docker` is not needed with the block. Write:\n{}",
+        indent(example.trim_end())
+    )))
+}
+
+fn indent(text: &str) -> String {
+    text.lines()
+        .map(|line| format!("    {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The runtime a service runs on: the one it names, or the one whose block
+/// it has, or `process`.
+fn pick_runtime(
+    name: &str,
+    service: &mut ServiceConfig,
+    registry: &Registry,
+) -> anyhow::Result<()> {
+    let blocks: Vec<&str> = registry
+        .runtime_names()
+        .into_iter()
+        .filter(|runtime| service.blocks.contains_key(*runtime))
+        .collect();
+    if blocks.len() > 1 {
+        anyhow::bail!(
+            "service '{name}' has blocks for more than one runtime ({}); keep one",
+            blocks.join(", ")
+        );
+    }
+    match blocks.first() {
+        Some(block) if service.runtime.is_empty() => service.runtime = block.to_string(),
+        Some(block) if service.runtime != *block => anyhow::bail!(
+            "service '{name}' names the runtime '{}' but has a `{block}:` block",
+            service.runtime
+        ),
+        Some(_) => {}
+        None if service.runtime.is_empty() => {
+            service.runtime = crate::registry::DEFAULT_RUNTIME.to_string()
+        }
+        None => {}
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_service_that_names_no_runtime_gets_the_process_one() {
-        let config: ArigConfig =
-            serde_yaml::from_str("services:\n  a:\n    command: echo hi\n").expect("parse");
+    fn parse(yaml: &str) -> ArigConfig {
+        ArigConfig::parse(yaml, Path::new("")).expect("the test config loads")
+    }
 
-        assert_eq!(config.services["a"].runtime, "process");
-        assert_eq!(config.services["a"].command.as_deref(), Some("echo hi"));
+    fn refused(yaml: &str) -> String {
+        match ArigConfig::parse(yaml, Path::new("")) {
+            Ok(_) => panic!("the config must be refused"),
+            Err(err) => err.to_string(),
+        }
     }
 
     #[test]
-    fn a_docker_service_needs_no_command() {
-        let config: ArigConfig = serde_yaml::from_str(
-            "services:\n  db:\n    runtime: docker\n    image: postgres:16\n    ports: [\"5432:5432\"]\n",
-        )
-        .expect("parse");
+    fn a_service_that_names_no_runtime_gets_the_process_one() {
+        let config = parse("services:\n  a:\n    command: echo hi\n");
+
+        assert_eq!(config.services["a"].runtime, "process");
+        assert_eq!(config.services["a"].command.as_deref(), Some("echo hi"));
+        assert!(config.warnings.is_empty(), "got: {:?}", config.warnings);
+    }
+
+    #[test]
+    fn a_docker_block_selects_the_docker_runtime() {
+        let config = parse(
+            "services:\n  db:\n    docker:\n      image: postgres:16\n      ports: [\"5432:5432\"]\n",
+        );
 
         let db = &config.services["db"];
         assert_eq!(db.runtime, "docker");
-        assert_eq!(db.image.as_deref(), Some("postgres:16"));
         assert!(db.command.is_none());
-        assert_eq!(db.ports, ["5432:5432"]);
+        let block: docker::DockerConfig = db.block("docker").expect("read").expect("present");
+        assert_eq!(block.image, "postgres:16");
+        assert_eq!(block.ports, ["5432:5432"]);
+        assert!(config.warnings.is_empty(), "got: {:?}", config.warnings);
+    }
+
+    #[test]
+    fn a_runtime_named_beside_its_own_block_is_accepted() {
+        let config = parse("services:\n  db:\n    runtime: docker\n    docker:\n      image: pg\n");
+        assert_eq!(config.services["db"].runtime, "docker");
+    }
+
+    #[test]
+    fn a_runtime_that_is_not_the_one_the_block_belongs_to_is_refused() {
+        let err = refused("services:\n  db:\n    runtime: process\n    docker:\n      image: pg\n");
+        assert!(err.contains("names the runtime 'process'"), "got: {err}");
+        assert!(err.contains("`docker:` block"), "got: {err}");
+    }
+
+    #[test]
+    fn image_and_ports_beside_the_common_keys_still_work_and_say_what_to_write() {
+        let config = parse(
+            "services:\n  db:\n    runtime: docker\n    image: postgres:16\n    ports: [\"5432:5432\"]\n",
+        );
+
+        let db = &config.services["db"];
+        let block: docker::DockerConfig = db.block("docker").expect("read").expect("present");
+        assert_eq!(block.image, "postgres:16");
+        assert_eq!(block.ports, ["5432:5432"]);
+        assert!(!db.blocks.contains_key("image") && !db.blocks.contains_key("ports"));
+
+        let [warning] = config.warnings.as_slice() else {
+            panic!("one warning, got: {:?}", config.warnings);
+        };
+        assert!(warning.contains("service 'db'"), "got: {warning}");
+        assert!(
+            warning.contains("    db:\n      docker:\n        image: postgres:16\n"),
+            "got: {warning}"
+        );
+    }
+
+    #[test]
+    fn image_both_beside_and_inside_the_block_is_refused() {
+        let err = refused(
+            "services:\n  db:\n    runtime: docker\n    image: pg\n    docker:\n      image: pg\n",
+        );
+        assert!(err.contains("beside its `docker:` block"), "got: {err}");
+    }
+
+    #[test]
+    fn ports_on_a_service_that_is_not_a_container_still_gives_it_an_address() {
+        let config = parse("services:\n  db:\n    command: db\n    ports: [\"15432:5432\"]\n");
+
+        assert_eq!(config.services["db"].runtime, "process");
+        assert_eq!(
+            config.address("db").expect("an address").to_string(),
+            "127.0.0.1:15432"
+        );
+        let [warning] = config.warnings.as_slice() else {
+            panic!("one warning, got: {:?}", config.warnings);
+        };
+        assert!(
+            warning.contains("address: 127.0.0.1:15432"),
+            "got: {warning}"
+        );
+    }
+
+    #[test]
+    fn a_probe_still_wins_over_ports_on_a_service_that_is_not_a_container() {
+        let config = parse(
+            "services:\n  db:\n    command: db\n    ports: [\"15432\"]\n    ready:\n      tcp: 10.0.0.5:6543\n",
+        );
+        assert_eq!(
+            config.address("db").expect("an address").to_string(),
+            "10.0.0.5:6543"
+        );
+        assert_eq!(config.warnings.len(), 1, "got: {:?}", config.warnings);
+    }
+
+    #[test]
+    fn an_address_wins_over_the_probe_and_the_runtime() {
+        let config = parse(
+            "services:\n  db:\n    address: db.internal:6000\n    docker:\n      image: pg\n      ports: [\"5432:5432\"]\n    ready:\n      tcp: 10.0.0.5:6543\n",
+        );
+        assert_eq!(
+            config.address("db").expect("an address").to_string(),
+            "db.internal:6000"
+        );
+    }
+
+    #[test]
+    fn an_address_that_is_not_host_and_port_is_refused() {
+        let err = refused("services:\n  db:\n    command: db\n    address: localhost\n");
+        assert!(err.contains("service 'db'"), "got: {err}");
+        assert!(err.contains("is not host:port"), "got: {err}");
+    }
+
+    #[test]
+    fn a_config_that_names_no_version_is_version_one() {
+        let config = parse("services:\n  a:\n    command: a\n");
+        assert_eq!(config.version, 1);
+        assert_eq!(parse("version: 1\nservices: {}\n").version, 1);
+    }
+
+    #[test]
+    fn a_version_this_arig_does_not_know_is_refused_with_what_to_do() {
+        let err = refused("version: 2\nservices: {}\n");
+        assert!(err.contains("version 2"), "got: {err}");
+        assert!(err.contains("arig update"), "got: {err}");
+
+        assert!(refused("version: 0\nservices: {}\n").contains("version 0"));
+    }
+
+    #[test]
+    fn the_schema_has_the_block_of_a_runtime_that_has_one() {
+        let schema = ArigConfig::schema().to_value();
+        let docker = &schema["$defs"]["ServiceConfig"]["properties"]["docker"];
+        assert_eq!(docker["required"], serde_json::json!(["image"]));
+        assert_eq!(docker["additionalProperties"], serde_json::json!(false));
     }
 
     #[test]
@@ -348,43 +673,5 @@ mod tests {
         config.rebase_working_dirs(Path::new(""));
 
         assert_eq!(config.services["a"].working_dir.as_deref(), Some("./inner"));
-    }
-
-    #[test]
-    fn a_port_maps_both_sides() {
-        assert_eq!(
-            PortMapping::parse("8080:80").expect("parse"),
-            PortMapping {
-                host: 8080,
-                container: 80
-            }
-        );
-    }
-
-    #[test]
-    fn a_bare_port_is_the_same_on_both_sides() {
-        assert_eq!(
-            PortMapping::parse("5432").expect("parse"),
-            PortMapping {
-                host: 5432,
-                container: 5432
-            }
-        );
-    }
-
-    #[test]
-    fn a_port_that_is_not_a_number_says_which_side_was_wrong() {
-        let err = PortMapping::parse("http:80")
-            .err()
-            .expect("'http' is not a port number");
-        assert!(err.to_string().contains("host"), "got: {err}");
-    }
-
-    #[test]
-    fn a_port_out_of_range_is_rejected() {
-        assert!(
-            PortMapping::parse("70000:80").is_err(),
-            "70000 does not fit in a port"
-        );
     }
 }

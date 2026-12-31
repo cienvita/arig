@@ -34,7 +34,7 @@ fn a_stack_is_ready_when_up_returns_and_answers_for_its_services() {
     let dir = workspace(
         "life",
         &format!(
-            "  hello:\n    command: echo hello\n    type: oneshot\n  db:\n    command: {IDLE}\n    ports: [\"15432:5432\"]\n    ready:\n      command: exit 0\n    depends_on: [hello]\n"
+            "  hello:\n    command: echo hello\n    type: oneshot\n  db:\n    command: {IDLE}\n    address: 127.0.0.1:15432\n    ready:\n      command: exit 0\n    depends_on: [hello]\n"
         ),
     );
 

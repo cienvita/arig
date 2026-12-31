@@ -8,6 +8,7 @@ pub mod docker;
 pub mod process;
 
 use crate::config::{ServiceConfig, ServiceType};
+use crate::refs::Address;
 use async_trait::async_trait;
 use std::fmt;
 use std::process::ExitStatus;
@@ -83,6 +84,18 @@ pub trait Runtime: Send + Sync {
         Ok(())
     }
 
+    /// Where a service on this runtime is reached from the host, if its
+    /// block says. Asked when the config is loaded, before anything runs, so
+    /// the answer can only come from the block.
+    fn address(&self, _spec: &ServiceConfig) -> Option<Address> {
+        None
+    }
+
+    /// The JSON schema of this runtime's block, for a runtime that has one.
+    fn block_schema(&self) -> Option<schemars::Schema> {
+        None
+    }
+
     async fn spawn(&self, name: &str, spec: &ServiceConfig) -> anyhow::Result<SpawnedService>;
 
     /// How this runtime rebuilds a service, as something the kernel runs the
@@ -96,8 +109,6 @@ pub trait Runtime: Send + Sync {
             runtime: process::NAME.to_string(),
             command: Some(command.clone()),
             build: None,
-            image: None,
-            ports: Vec::new(),
             service_type: ServiceType::Oneshot,
             working_dir: spec.working_dir.clone(),
             env: spec.env.clone(),
@@ -106,6 +117,8 @@ pub trait Runtime: Send + Sync {
             timeout: spec.timeout,
             shutdown: None,
             restart: Default::default(),
+            address: None,
+            blocks: Default::default(),
         })
     }
 }

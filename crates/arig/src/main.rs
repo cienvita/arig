@@ -261,7 +261,7 @@ async fn run(cli: Cli) -> anyhow::Result<Option<Done>> {
 
     match cli.command {
         Commands::Schema => {
-            let schema = schemars::schema_for!(config::ArigConfig);
+            let schema = config::ArigConfig::schema();
             println!("{}", serde_json::to_string_pretty(&schema)?);
             Ok(None)
         }
@@ -291,7 +291,7 @@ async fn run(cli: Cli) -> anyhow::Result<Option<Done>> {
             wait,
             wait_timeout,
         } => {
-            let config = config::ArigConfig::load(&cli.file)?;
+            let config = load(&cli.file)?;
             let opts = up::UpOptions {
                 detached: detach,
                 no_build,
@@ -325,11 +325,11 @@ async fn run(cli: Cli) -> anyhow::Result<Option<Done>> {
             tail,
             follow,
         } => {
-            let config = config::ArigConfig::load(&cli.file)?;
+            let config = load(&cli.file)?;
             logs::logs(&config, service.as_deref(), tail, follow).map(|()| None)
         }
         Commands::Env { service } => {
-            let config = config::ArigConfig::load(&cli.file)?;
+            let config = load(&cli.file)?;
             let Some(spec) = config.services.get(&service) else {
                 anyhow::bail!("no service '{service}' in this stack");
             };
@@ -379,6 +379,16 @@ async fn run(cli: Cli) -> anyhow::Result<Option<Done>> {
             client::build(&cwd, &service, timeout).await.map(Some)
         }
     }
+}
+
+/// Load the config and show what it warns about. The detached supervisor
+/// loads without this: whoever started it has shown the warnings already.
+fn load(path: &std::path::Path) -> anyhow::Result<config::ArigConfig> {
+    let config = config::ArigConfig::load(path)?;
+    for warning in &config.warnings {
+        eprintln!("arig: warning: {warning}");
+    }
+    Ok(config)
 }
 
 fn init() -> anyhow::Result<()> {

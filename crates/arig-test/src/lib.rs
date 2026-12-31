@@ -70,7 +70,7 @@ impl std::fmt::Display for Error {
             Error::Failed { message } => f.write_str(message),
             Error::NoAddress { service } => write!(
                 f,
-                "'{service}' has no address; it needs a ready.tcp, a ready.http or a ports entry"
+                "'{service}' has no address; it needs an address, a ready.tcp, a ready.http or a published docker port"
             ),
         }
     }

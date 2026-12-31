@@ -42,9 +42,9 @@ Reads `arig.yaml` in the current directory. Example:
 
     services:
       db:
-        runtime: docker
-        image: postgres:16
-        ports: ["5432:5432"]
+        docker:
+          image: postgres:16
+          ports: ["5432:5432"]
         env:
           POSTGRES_PASSWORD: dev
         ready:
@@ -88,10 +88,11 @@ An `env:` value can refer to where another service is reached, with
       env:
         DATABASE_URL: postgres://${db.host}:${db.port}/app
 
-The address is what the named service already declares: the target of its
-`ready.tcp` or `ready.http`, or failing that the host side of its first
-`ports:` entry on `127.0.0.1`. It is the address as seen from the host arig
-runs on. A reference to a service that does not exist, or that declares no
+The address is what the named service already declares: its `address:`
+(`host:port`), or failing that the target of its `ready.tcp` or `ready.http`,
+or failing that what its runtime reports, which for docker is the host side
+of the first `ports:` entry on `127.0.0.1`. It is the address as seen from
+the host arig runs on. A reference to a service that does not exist, or that declares no
 address, fails when the config is loaded. Braces that do not hold a
 `name.field`, `${HOME}` for one, are left alone, and `$${db.port}` writes a
 reference out literally. `arig env <service>` prints a service's `env:` with
@@ -218,11 +219,28 @@ queued. A start that has spawned and is only waiting on its readiness probe is
 not holding the service, so a command arriving then takes it over and the
 waiting one reports that it was superseded.
 
+## Config version
+
+`version:` at the top of `arig.yaml` is the format the file is written in.
+Left out, it is 1, the only one so far. It goes up only for a change that
+would alter what an existing config means. An arig that is given a higher
+version than it knows refuses the file and says to update.
+
 ## Runtimes
 
-`runtime:` picks what runs a service. It defaults to `process`.
+A runtime is what runs a service. `process`, the default, runs `command`
+through the system shell.
 
-`process` runs `command` through the system shell.
+A runtime's own settings go in a block named after it, and a service with
+that block runs on that runtime: a `docker:` block makes a docker service.
+`runtime:` can still name the runtime, and must then agree with the block.
+The runtime checks its block, so a key it does not have is an error.
+
+    services:
+      db:
+        docker:
+          image: postgres:16
+          ports: ["5432:5432"]
 
 `docker` runs `image` as a container on the local daemon, named
 `arig-<service>`. `ports` publishes to the host as `host:container`, or a bare
