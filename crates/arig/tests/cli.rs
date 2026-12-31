@@ -236,6 +236,32 @@ fn env_prints_a_service_environment_with_references_resolved() {
 }
 
 #[test]
+fn a_docker_service_written_the_old_way_still_loads_and_says_what_to_write() {
+    let dir = workspace(
+        "env-old-docker",
+        "services:\n  db:\n    runtime: docker\n    image: postgres:16\n    ports: [\"5432:5432\"]\n  api:\n    command: api\n    env:\n      DB: ${db.host}:${db.port}\n",
+    );
+
+    let env = arig(&dir)
+        .args(["env", "api"])
+        .output()
+        .expect("run arig env");
+
+    assert!(env.status.success(), "env failed");
+    assert_eq!(
+        String::from_utf8_lossy(&env.stdout).trim_end(),
+        "DB=127.0.0.1:5432"
+    );
+    let stderr = String::from_utf8_lossy(&env.stderr);
+    assert!(
+        stderr.contains("arig: warning: service 'db'"),
+        "got: {stderr}"
+    );
+    assert!(stderr.contains("docker:"), "got: {stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_reference_that_cannot_resolve_fails_up_before_anything_starts() {
     let dir = workspace(
         "env-bad",

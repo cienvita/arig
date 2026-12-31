@@ -14,6 +14,13 @@
       "additionalProperties": {
         "$ref": "#/$defs/ServiceConfig"
       }
+    },
+    "version": {
+      "description": "The format this file is written in. Left out, it is 1. It goes up only\nwhen a change would alter what an existing config means; an arig that\nreads a higher number than it knows refuses the file.",
+      "type": "integer",
+      "format": "uint32",
+      "default": 1,
+      "minimum": 1
     }
   },
   "required": [
@@ -90,6 +97,13 @@
     "ServiceConfig": {
       "type": "object",
       "properties": {
+        "address": {
+          "description": "Where this service is reached from the host, as \"host:port\": what\n`${name.host}` and `${name.port}` stand for. Left out, it is taken\nfrom the readiness probe, then from the runtime (a docker service's\nfirst published port).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "build": {
           "description": "Command that rebuilds this service; run by `arig build` and\n`arig restart --build`. Runs on the host through the system shell, in\nworking_dir with env, whatever the runtime.",
           "type": [
@@ -112,6 +126,29 @@
             "type": "string"
           }
         },
+        "docker": {
+          "title": "The docker runtime's block",
+          "description": "A service's `docker:` block.",
+          "type": "object",
+          "properties": {
+            "image": {
+              "description": "Container image to run.",
+              "type": "string"
+            },
+            "ports": {
+              "description": "Ports to publish, as \"host:container\" or a bare port for both.",
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "image"
+          ]
+        },
         "env": {
           "description": "Extra environment variables to set for the process. A value may refer\nto where another service is reached with `${name.host}` and\n`${name.port}`.",
           "type": "object",
@@ -119,21 +156,6 @@
             "type": "string"
           },
           "default": {}
-        },
-        "image": {
-          "description": "Container image. Required by the `docker` runtime, ignored otherwise.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "ports": {
-          "description": "Ports to publish, as \"host:container\" or a bare port for both.\n`docker` only.",
-          "type": "array",
-          "default": [],
-          "items": {
-            "type": "string"
-          }
         },
         "ready": {
           "description": "Optional readiness probe. Dependents wait until this passes.",
@@ -151,9 +173,8 @@
           "$ref": "#/$defs/RestartPolicy"
         },
         "runtime": {
-          "description": "Which runtime runs this service. `process` runs it via the system\nshell; `docker` runs it as a container.",
-          "type": "string",
-          "default": "process"
+          "description": "Which runtime runs this service. Left out, it is the runtime whose\nblock the service has (`docker:` for one), or `process`, which runs\n`command` via the system shell.",
+          "type": "string"
         },
         "shutdown": {
           "description": "Optional shutdown hook. When present, this command is run instead of\nsignalling the process directly. Useful for thin CLI wrappers that\ndelegate to a daemon (e.g. `docker compose up`).",
@@ -184,7 +205,8 @@
             "null"
           ]
         }
-      }
+      },
+      "additionalProperties": true
     },
     "ServiceType": {
       "description": "How arig should treat a service for shutdown and exit semantics.",

@@ -48,6 +48,22 @@ impl Registry {
         self.probes.insert(probe.name(), probe);
     }
 
+    /// The names services can select a runtime by, in order.
+    pub fn runtime_names(&self) -> Vec<&'static str> {
+        let mut names: Vec<&'static str> = self.runtimes.keys().copied().collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// The schema of each runtime's block, for the runtimes that have one,
+    /// in name order.
+    pub fn block_schemas(&self) -> Vec<(&'static str, schemars::Schema)> {
+        self.runtime_names()
+            .into_iter()
+            .filter_map(|name| Some((name, self.runtimes[name].block_schema()?)))
+            .collect()
+    }
+
     pub fn runtime(&self, name: &str) -> anyhow::Result<&Arc<dyn Runtime>> {
         self.runtimes
             .get(name)

@@ -5,8 +5,9 @@
 //! found and replaced rather than colliding with the new one.
 
 use super::{Exit, OutputStream, RunningService, Runtime, SpawnedService, StopOutcome};
-use crate::config::{PortMapping, ServiceConfig};
+use crate::config::ServiceConfig;
 use crate::event::{Bus, event};
+use crate::refs::Address;
 use anyhow::Context;
 use async_trait::async_trait;
 use bollard::Docker;
@@ -18,6 +19,8 @@ use bollard::query_parameters::{
     WaitContainerOptions,
 };
 use futures::StreamExt;
+use schemars::JsonSchema;
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -41,6 +44,68 @@ const PIPE_BUFFER: usize = 64 * 1024;
 /// "no deadline".
 const WAIT_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
+/// The host a published container port is reached on.
+const LOCALHOST: &str = "127.0.0.1";
+
+/// A service's `docker:` block.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(title = "The docker runtime's block")]
+pub struct DockerConfig {
+    /// Container image to run.
+    pub image: String,
+    /// Ports to publish, as "host:container" or a bare port for both.
+    #[serde(default)]
+    pub ports: Vec<String>,
+}
+
+impl DockerConfig {
+    /// The block of a service this runtime has been selected for.
+    fn of(name: &str, spec: &ServiceConfig) -> anyhow::Result<Self> {
+        spec.block(NAME)
+            .map_err(|err| anyhow::anyhow!("service '{name}': {err}"))?
+            .ok_or_else(|| {
+                anyhow::anyhow!("service '{name}' has no `docker:` block to take its image from")
+            })
+    }
+}
+
+/// A published port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortMapping {
+    pub host: u16,
+    pub container: u16,
+}
+
+impl PortMapping {
+    /// Parse a `ports:` entry: "8080:80", or "80" for the same port on both
+    /// sides. Rejected here rather than at spawn time so a typo fails before
+    /// anything starts.
+    pub fn parse(spec: &str) -> anyhow::Result<Self> {
+        let (host, container) = match spec.split_once(':') {
+            Some((h, c)) => (h, c),
+            None => (spec, spec),
+        };
+        let port = |s: &str, side| {
+            s.trim()
+                .parse::<u16>()
+                .map_err(|e| anyhow::anyhow!("{side} port '{s}' in '{spec}' is not a port: {e}"))
+        };
+        Ok(Self {
+            host: port(host, "host")?,
+            container: port(container, "container")?,
+        })
+    }
+}
+
+/// Where the host side of a `ports:` entry is reached.
+pub fn published(entry: &str) -> Option<Address> {
+    Some(Address {
+        host: LOCALHOST.to_string(),
+        port: PortMapping::parse(entry).ok()?.host,
+    })
+}
+
 pub struct DockerRuntime {
     bus: Bus,
 }
@@ -63,10 +128,7 @@ impl Runtime for DockerRuntime {
     }
 
     fn validate(&self, name: &str, spec: &ServiceConfig) -> anyhow::Result<()> {
-        if spec.image.is_none() {
-            anyhow::bail!("service '{name}' has no image");
-        }
-        for port in &spec.ports {
+        for port in &DockerConfig::of(name, spec)?.ports {
             PortMapping::parse(port)?;
         }
         // Docker names are [a-zA-Z0-9][a-zA-Z0-9_.-]*, and arig prefixes its
@@ -88,11 +150,21 @@ impl Runtime for DockerRuntime {
         Ok(())
     }
 
+    fn address(&self, spec: &ServiceConfig) -> Option<Address> {
+        let block: DockerConfig = spec.block(NAME).ok()??;
+        published(block.ports.first()?)
+    }
+
+    fn block_schema(&self) -> Option<schemars::Schema> {
+        let mut schema = schemars::schema_for!(DockerConfig);
+        // It goes inside the config's schema, which says this once already.
+        schema.remove("$schema");
+        Some(schema)
+    }
+
     async fn spawn(&self, name: &str, spec: &ServiceConfig) -> anyhow::Result<SpawnedService> {
-        let image = spec
-            .image
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("service '{name}' has no image"))?;
+        let block = DockerConfig::of(name, spec)?;
+        let image = block.image.as_str();
 
         let docker =
             Docker::connect_with_local_defaults().context("cannot reach the docker daemon")?;
@@ -110,7 +182,7 @@ impl Runtime for DockerRuntime {
 
         let mut exposed = Vec::new();
         let mut bindings: HashMap<String, Option<Vec<PortBinding>>> = HashMap::new();
-        for port in &spec.ports {
+        for port in &block.ports {
             let mapping = PortMapping::parse(port)?;
             let key = format!("{}/tcp", mapping.container);
             exposed.push(key.clone());
@@ -401,12 +473,17 @@ mod tests {
     use crate::config::ServiceType;
 
     fn spec(image: Option<&str>, ports: &[&str]) -> ServiceConfig {
+        let mut blocks = std::collections::BTreeMap::new();
+        if let Some(image) = image {
+            blocks.insert(
+                NAME.to_string(),
+                serde_json::json!({ "image": image, "ports": ports }),
+            );
+        }
         ServiceConfig {
             runtime: NAME.to_string(),
             command: None,
             build: None,
-            image: image.map(str::to_string),
-            ports: ports.iter().map(|p| p.to_string()).collect(),
             service_type: ServiceType::Service,
             working_dir: None,
             env: HashMap::new(),
@@ -415,6 +492,8 @@ mod tests {
             timeout: None,
             shutdown: None,
             restart: Default::default(),
+            address: None,
+            blocks,
         }
     }
 
@@ -470,6 +549,71 @@ mod tests {
             .err()
             .expect("a hook the runtime will not run must not be accepted silently");
         assert!(err.to_string().contains("shutdown hook"), "got: {err}");
+    }
+
+    #[test]
+    fn a_port_maps_both_sides() {
+        assert_eq!(
+            PortMapping::parse("8080:80").expect("parse"),
+            PortMapping {
+                host: 8080,
+                container: 80
+            }
+        );
+    }
+
+    #[test]
+    fn a_bare_port_is_the_same_on_both_sides() {
+        assert_eq!(
+            PortMapping::parse("5432").expect("parse"),
+            PortMapping {
+                host: 5432,
+                container: 5432
+            }
+        );
+    }
+
+    #[test]
+    fn a_port_that_is_not_a_number_says_which_side_was_wrong() {
+        let err = PortMapping::parse("http:80")
+            .err()
+            .expect("'http' is not a port number");
+        assert!(err.to_string().contains("host"), "got: {err}");
+    }
+
+    #[test]
+    fn a_port_out_of_range_is_rejected() {
+        assert!(
+            PortMapping::parse("70000:80").is_err(),
+            "70000 does not fit in a port"
+        );
+    }
+
+    #[test]
+    fn a_key_the_block_does_not_have_is_refused_by_name() {
+        let mut spec = spec(Some("postgres:16"), &[]);
+        spec.blocks.insert(
+            NAME.to_string(),
+            serde_json::json!({ "image": "postgres:16", "prots": ["5432"] }),
+        );
+        let err = runtime()
+            .validate("db", &spec)
+            .err()
+            .expect("a misspelt key must not be passed over");
+        let err = err.to_string();
+        assert!(err.contains("service 'db'"), "got: {err}");
+        assert!(err.contains("`docker:` block"), "got: {err}");
+        assert!(err.contains("prots"), "got: {err}");
+    }
+
+    #[test]
+    fn the_address_is_the_host_side_of_the_first_published_port() {
+        let address = runtime()
+            .address(&spec(Some("redis"), &["16379:6379", "8080"]))
+            .expect("a published port is an address");
+        assert_eq!(address.to_string(), "127.0.0.1:16379");
+
+        assert!(runtime().address(&spec(Some("redis"), &[])).is_none());
     }
 
     #[test]

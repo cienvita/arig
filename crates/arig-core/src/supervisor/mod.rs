@@ -2235,7 +2235,7 @@ fn stopped(bus: &Bus, name: &str, status: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{DirsConfig, ReadyProbe, ServiceConfig};
+    use crate::config::{ReadyProbe, ServiceConfig};
     use crate::probe::Probe;
     use crate::registry::DEFAULT_RUNTIME;
     use crate::runtime::{Runtime, SpawnedService};
@@ -2457,8 +2457,6 @@ mod tests {
             runtime: DEFAULT_RUNTIME.to_string(),
             command: Some("never run: the fake runtime ignores it".to_string()),
             build: None,
-            image: None,
-            ports: Vec::new(),
             service_type: ServiceType::Service,
             working_dir: None,
             env: HashMap::new(),
@@ -2467,6 +2465,8 @@ mod tests {
             timeout: None,
             shutdown: None,
             restart: Default::default(),
+            address: None,
+            blocks: Default::default(),
         }
     }
 
@@ -2613,10 +2613,7 @@ mod tests {
                         .expect("a oneshot must be one of the services")
                         .service_type = ServiceType::Oneshot;
                 }
-                ArigConfig {
-                    dirs: DirsConfig::default(),
-                    services: config,
-                }
+                ArigConfig::of(config)
             }
         };
 
