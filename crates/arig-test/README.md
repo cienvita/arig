@@ -2,7 +2,8 @@
 
 > **Experimental.** This project is an experiment. Do not rely on it in
 > production or for any other work that matters: it may have serious bugs
-> and can change in incompatible ways at any time.
+> and can change in incompatible ways at any time. See the
+> [stability stages](https://github.com/cienvita/.github/blob/main/STABILITY.md).
 
 Run an [arig](https://github.com/cienvita/arig) stack for the length of a Rust
 test: the databases, services and one-off jobs in an `arig.yaml`, started
