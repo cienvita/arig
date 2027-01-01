@@ -1,5 +1,11 @@
 # arig
 
+[![stability: experimental](https://img.shields.io/badge/stability-experimental-orange)](https://github.com/cienvita/.github/blob/main/STABILITY.md)
+[![crates.io](https://img.shields.io/crates/v/arig.svg)](https://crates.io/crates/arig)
+[![release](https://img.shields.io/github/v/release/cienvita/arig)](https://github.com/cienvita/arig/releases/latest)
+[![ci](https://github.com/cienvita/arig/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/cienvita/arig/actions/workflows/ci.yml)
+[![license](https://img.shields.io/crates/l/arig.svg)](#license)
+
 > **Experimental.** This project is an experiment. Do not rely on it in
 > production or for any other work that matters: it may have serious bugs
 > and can change in incompatible ways at any time. See the
