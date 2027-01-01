@@ -1,5 +1,9 @@
 # arig-core
 
+> **Experimental.** This project is an experiment. Do not rely on it in
+> production or for any other work that matters: it may have serious bugs
+> and can change in incompatible ways at any time.
+
 The supervisor, config and client behind [arig](https://github.com/cienvita/arig),
 a polyglot service orchestrator.
 

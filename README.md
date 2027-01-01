@@ -1,5 +1,9 @@
 # arig
 
+> **Experimental.** This project is an experiment. Do not rely on it in
+> production or for any other work that matters: it may have serious bugs
+> and can change in incompatible ways at any time.
+
 A polyglot service orchestrator. Reads a YAML file describing a set of
 services with their commands and dependencies, then builds and runs them
 locally with the right startup ordering.
