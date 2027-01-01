@@ -75,7 +75,7 @@ checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
 name = "arig"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "anyhow",
  "arig-core",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "arig-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "arig-test"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arig-core",
